@@ -204,22 +204,54 @@ file2 = config.json|2072
 file3 = configuration.json|73
 
 [serve]
+; дефолты подобраны под 16GB VRAM + 64GB RAM
 host = 127.0.0.1
 port = 8080
-; контекст: auto | число
-ctx = auto
-; квантование KV: seal4, seal2, int8, fp8, ...
-kv-quant = seal4
+; контекст: auto | число (262144 много для 16GB VRAM; 65536 безопасно)
+ctx = 65536
+; квантование KV: seal42 — компактный KV, экономит VRAM
+kv-quant = seal42
 ; drafter: true/false (использовать ли скачанный DFlash2)
 drafter = true
-; vision через mmproj: true/false
-vision = true
+; vision через mmproj: true/false (выключено — экономим память)
+vision = false
 ; держать таблицу эмбеддингов в RAM: true/false
 embed-host = true
 ; бюджет VRAM (пусто = auto): например 12gb
 vram-budget =
 ; дополнительные аргументы seppia serve (дословно)
 extra =
+; — дополнительно —
+profile =
+prefill-chunk =
+kv-grow = true
+; KV-кэш с выгрузкой в RAM при нехватке VRAM
+kv-host-budget = 8gb
+; резерв VRAM под десктоп/драйверы
+vram-reserve = 1G
+; MoE-эксперты в RAM (модель ~32GB, в 16GB VRAM не влезает целиком)
+moe-host-budget = 24gb
+; spilled-MoE: hybrid = горячие слои на GPU, остальное в RAM
+spill-mode = hybrid
+drafter-path =
+; семплирование по умолчанию (рекомендации Qwen для A3B)
+temperature = 0.6
+top-p = 0.95
+top-k = 20
+min-p =
+presence-penalty =
+frequency-penalty =
+repeat-penalty =
+structured-outputs =
+max-model-len =
+log-level =
+lang =
+api-key = seppia
+cors-origin =
+max-connections =
+max-queue =
+rpm-limit =
+model-id =
 "#;
 
 impl Config {
