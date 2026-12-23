@@ -29,6 +29,9 @@ pub struct ServeOpts {
     pub embed_host: bool,
     pub vram_budget: String,
     pub extra: String,
+    /// прочие ключи [serve], известные только этой версии seppia:
+    /// (имя_флага_без_дефисов, значение); значение "true" = только флаг
+    pub extra_args: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -299,6 +302,23 @@ impl Config {
                 vram_budget: s(&sections, "serve", "vram-budget")
                     .unwrap_or_default(),
                 extra: s(&sections, "serve", "extra").unwrap_or_default(),
+                extra_args: {
+                    const KNOWN: &[&str] = &[
+                        "host", "port", "ctx", "kv-quant", "drafter", "vision", "embed-host",
+                        "vram-budget", "extra",
+                    ];
+                    let mut v: Vec<(String, String)> = sections
+                        .get("serve")
+                        .map(|m| {
+                            m.iter()
+                                .filter(|(k, _)| !KNOWN.contains(&k.as_str()))
+                                .map(|(k, val)| (k.clone(), val.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    v.sort();
+                    v
+                },
             },
         };
 

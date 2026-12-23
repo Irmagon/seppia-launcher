@@ -11,6 +11,9 @@ const NO_WINDOW: u32 = 0x08000000;
 
 use crate::{aria, gpu};
 
+/// Дефолтная версия seppia для установки (тег релиза GitHub).
+pub const DEFAULT_VERSION: &str = "v0.7.0";
+
 /// Версия установленного seppia.exe (вывод `--version`), если он есть.
 pub fn installed_version(exe: &Path) -> Option<String> {
     if !exe.is_file() {

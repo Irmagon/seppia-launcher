@@ -77,6 +77,18 @@ pub fn build_args(cfg: &Config) -> Vec<String> {
         args.push(tok.to_string());
     }
 
+    // дополнительные параметры из [serve] (только поддерживаемые версией)
+    for (key, value) in &cfg.serve.extra_args {
+        let v = value.trim();
+        if v.is_empty() || v == "false" {
+            continue;
+        }
+        args.push(format!("--{key}"));
+        if v != "true" {
+            args.push(v.to_string());
+        }
+    }
+
     args
 }
 

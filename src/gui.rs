@@ -14,7 +14,7 @@ const NO_WINDOW: u32 = 0x08000000;
 use eframe::egui;
 
 use crate::config::FileSpec;
-use crate::{aria, config, engine, gpu, hf, launch, models};
+use crate::{aria, config, engine, gpu, hf, launch, models, settings};
 
 enum Event {
     Log(String),
@@ -107,6 +107,10 @@ struct App {
     hf_list_repo: String,
     hf_selected: HashSet<String>,
     hf_sizes: HashMap<String, u64>,
+    // окно настроек serve
+    settings_open: bool,
+    settings_vals: Vec<(String, String)>,
+    avail_flags: Option<HashSet<String>>,
 }
 
 impl App {
@@ -119,7 +123,7 @@ impl App {
             gpu_line: String::new(),
             engine_line: String::new(),
             releases: Vec::new(),
-            engine_version: None,
+            engine_version: Some(engine::DEFAULT_VERSION.to_string()),
             tx,
             rx,
             busy: false,
@@ -132,6 +136,9 @@ impl App {
             hf_list_repo: String::new(),
             hf_selected: HashSet::new(),
             hf_sizes: HashMap::new(),
+            settings_open: false,
+            settings_vals: Vec::new(),
+            avail_flags: None,
         };
 
         let g = gpu::query();
@@ -405,6 +412,65 @@ impl App {
         });
     }
 
+    fn open_settings(&mut self) {
+        // флаги, поддерживаемые установленной версией seppia
+        if self.avail_flags.is_none() {
+            self.avail_flags = Some(settings::available_flags(&self.dir.join("seppia.exe")));
+        }
+        let Some(cfg) = self.cfg.clone() else {
+            self.push_log("config.ini не загружен".into());
+            return;
+        };
+        let mut vals: Vec<(String, String)> = Vec::new();
+        for it in settings::ITEMS {
+            let v = match it.key {
+                "host" => cfg.serve.host.clone(),
+                "port" => cfg.serve.port.to_string(),
+                "ctx" => cfg.serve.ctx.clone(),
+                "kv-quant" => cfg.serve.kv_quant.clone(),
+                "drafter" => cfg.serve.drafter.to_string(),
+                "vision" => cfg.serve.vision.to_string(),
+                "embed-host" => cfg.serve.embed_host.to_string(),
+                "vram-budget" => cfg.serve.vram_budget.clone(),
+                _ => String::new(),
+            };
+            vals.push((it.key.to_string(), v));
+        }
+        for it in settings::ADV_ITEMS {
+            let v = cfg
+                .serve
+                .extra_args
+                .iter()
+                .find(|(k, _)| k == it.key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            vals.push((format!("adv:{}", it.key), v));
+        }
+        self.settings_vals = vals;
+        self.settings_open = true;
+    }
+
+    fn save_settings(&mut self) {
+        let updates: Vec<(&str, String)> = self
+            .settings_vals
+            .iter()
+            .map(|(k, v)| {
+                let key = k.strip_prefix("adv:").unwrap_or(k);
+                (key, v.clone())
+            })
+            .collect();
+        if let Err(e) = settings::save_serve(&self.cfg_path, &updates) {
+            self.push_log(format!("ОШИБКА сохранения config.ini: {e}"));
+            return;
+        }
+        match config::Config::load(&self.cfg_path) {
+            Ok(c) => self.cfg = Some(c),
+            Err(e) => self.push_log(format!("Ошибка config.ini: {e}")),
+        }
+        self.settings_open = false;
+        self.push_log("Настройки сохранены в config.ini".into());
+    }
+
     fn start_serve(&mut self) {
         let Some(cfg) = self.cfg.clone() else {
             self.push_log("config.ini не загружен".into());
@@ -546,6 +612,9 @@ impl eframe::App for App {
                         .args(["/C", "start", "", self.cfg_path.to_string_lossy().as_ref()])
                         .spawn();
                 }
+                if ui.button("Настройки…").clicked() {
+                    self.open_settings();
+                }
             });
 
             ui.separator();
@@ -675,5 +744,108 @@ impl eframe::App for App {
                     }
                 });
         });
+
+        // окно настроек serve (только параметры, поддерживаемые версией seppia)
+        if self.settings_open {
+            let mut close = false;
+            let mut save = false;
+            let mut open = self.settings_open;
+            let avail = self.avail_flags.clone().unwrap_or_default();
+            egui::Window::new("Настройки serve")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(560.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(600.0)
+                        .show(ui, |ui| {
+                            if avail.is_empty() {
+                                ui.colored_label(
+                                    egui::Color32::GOLD,
+                                    "seppia.exe не найден — показаны все параметры без фильтра по версии",
+                                );
+                            }
+                            for (idx, it) in settings::ITEMS.iter().enumerate() {
+                                if !avail.is_empty() && !avail.contains(it.flag) {
+                                    continue; // версия seppia не поддерживает этот параметр
+                                }
+                                let Some((_, val)) = self.settings_vals.get_mut(idx) else {
+                                    continue;
+                                };
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(it.label);
+                                        ui.add_space(8.0);
+                                        if it.is_bool {
+                                            let mut b = val == "true";
+                                            if ui.checkbox(&mut b, "").changed() {
+                                                *val = b.to_string();
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::TextEdit::singleline(val)
+                                                    .desired_width(220.0),
+                                            );
+                                        }
+                                    });
+                                    ui.colored_label(egui::Color32::GRAY, it.desc);
+                                });
+                            }
+
+                            // — дополнительно —
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.strong("Дополнительно");
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                "остальные параметры seppia serve; применяются только поддерживаемые версией",
+                            );
+                            let base = settings::ITEMS.len();
+                            for (i, it) in settings::ADV_ITEMS.iter().enumerate() {
+                                let flag = format!("--{}", it.key);
+                                if !avail.is_empty() && !avail.contains(&flag) {
+                                    continue;
+                                }
+                                let slot = base + i;
+                                let Some((_, val)) = self.settings_vals.get_mut(slot) else {
+                                    continue;
+                                };
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(it.label);
+                                        ui.add_space(8.0);
+                                        if it.is_bool {
+                                            let mut b = val == "true";
+                                            if ui.checkbox(&mut b, "").changed() {
+                                                *val = b.to_string();
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::TextEdit::singleline(val)
+                                                    .desired_width(220.0),
+                                            );
+                                        }
+                                    });
+                                    ui.colored_label(egui::Color32::GRAY, it.desc);
+                                });
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Закрыть без сохранения").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            self.settings_open = open;
+            if save {
+                self.save_settings();
+            }
+            if close {
+                self.settings_open = false;
+            }
+        }
     }
 }

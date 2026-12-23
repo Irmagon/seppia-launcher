@@ -48,7 +48,13 @@ fn print_gpu() {
 fn do_engines(exe_dir: &Path) -> Result<std::path::PathBuf, String> {
     let mut log = |s: String| println!("{s}");
     let aria_path = aria::ensure(exe_dir, &mut log)?;
-    let seppia = engine::ensure(exe_dir, &aria_path, &mut log, false, None)?;
+    let seppia = engine::ensure(
+        exe_dir,
+        &aria_path,
+        &mut log,
+        false,
+        Some(engine::DEFAULT_VERSION),
+    )?;
     Ok(seppia)
 }
 

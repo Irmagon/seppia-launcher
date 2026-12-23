@@ -9,6 +9,7 @@ mod hf;
 mod launch;
 mod menu;
 mod models;
+mod settings;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
