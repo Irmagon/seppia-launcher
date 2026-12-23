@@ -1,0 +1,322 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct FileSpec {
+    pub subpath: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+pub struct RepoSpec {
+    pub repo: String,
+    /// локальная подпапка внутри models-dir (None = прямо в models-dir)
+    pub subdir: Option<String>,
+    pub enable: bool,
+    pub files: Vec<FileSpec>,
+}
+
+pub struct ServeOpts {
+    pub host: String,
+    pub port: u16,
+    pub ctx: String,
+    pub kv_quant: String,
+    pub drafter: bool,
+    pub vision: bool,
+    pub embed_host: bool,
+    pub vram_budget: String,
+    pub extra: String,
+}
+
+pub struct Config {
+    pub base_dir: PathBuf,
+    pub models_dir: PathBuf,
+    pub model_name: String,
+    pub mirrors: Vec<String>,
+    pub connections: u32,
+    pub split: String,
+    pub max_tries: u32,
+    pub reserve_mb: u64,
+    pub confirm: bool,
+    pub probe: bool,
+    pub probe_bytes: u64,
+    pub model: RepoSpec,
+    pub drafter: RepoSpec,
+    pub serve: ServeOpts,
+}
+
+type Sections = HashMap<String, HashMap<String, String>>;
+
+fn parse_text(text: &str) -> Sections {
+    let mut sections: Sections = HashMap::new();
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let name = t[1..t.len() - 1].trim().to_lowercase();
+            sections.entry(name.clone()).or_default();
+            cur = Some(name);
+            continue;
+        }
+        if let Some(sec) = &cur {
+            if let Some((k, v)) = t.split_once('=') {
+                sections
+                    .get_mut(sec)
+                    .unwrap()
+                    .insert(k.trim().to_lowercase(), v.trim().to_string());
+            }
+        }
+    }
+    sections
+}
+
+fn s(sections: &Sections, sec: &str, key: &str) -> Option<String> {
+    sections.get(sec)?.get(key).cloned()
+}
+
+fn boolean(v: &str, def: bool) -> bool {
+    match v.to_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "да" => true,
+        "0" | "false" | "no" | "off" | "нет" => false,
+        _ => def,
+    }
+}
+
+fn parse_repo(sections: &Sections, sec: &str, default_enable: bool) -> RepoSpec {
+    let repo = s(sections, sec, "repo").unwrap_or_default();
+    let subdir = s(sections, sec, "subdir").filter(|x| !x.is_empty());
+    let enable = s(sections, sec, "enable")
+        .map(|v| boolean(&v, default_enable))
+        .unwrap_or(default_enable);
+
+    let props = sections.get(sec);
+    let mut numbered: Vec<(u32, String, String)> = Vec::new();
+    if let Some(props) = props {
+        for (k, v) in props {
+            if let Some(rest) = k.strip_prefix("file") {
+                if let Ok(n) = rest.parse::<u32>() {
+                    if let Some((p, sz)) = v.split_once('|') {
+                        numbered.push((
+                            n,
+                            p.trim().to_string(),
+                            sz.trim().to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    numbered.sort_by_key(|x| x.0);
+    let mut files: Vec<FileSpec> = Vec::new();
+    for (n, path, size) in numbered {
+        let sha = props
+            .and_then(|p| p.get(&format!("file{n}-sha256")))
+            .filter(|x| !x.is_empty())
+            .cloned();
+        files.push(FileSpec {
+            subpath: path,
+            size: size.parse().unwrap_or(0),
+            sha256: sha,
+        });
+    }
+
+    RepoSpec {
+        repo,
+        subdir,
+        enable,
+        files,
+    }
+}
+
+pub const DEFAULT_INI: &str = r#"; ============================================================
+;  seppia launcher — config.ini
+;  Модели: https://github.com/sfumato-ai/seppia (раздел Supported Models)
+; ============================================================
+
+[general]
+; зеркала в порядке приоритета: huggingface, hf-mirror, modelscope
+mirrors = huggingface,hf-mirror,modelscope
+connections = 8
+split = 8M
+max-tries = 5
+; запас свободного места на диске сверх объёма загрузки, MiB
+reserve-mb = 512
+; спрашивать подтверждение перед загрузкой
+confirm = true
+; замерять скорость зеркал перед загрузкой
+probe = true
+; объём пробы, байт
+probe-bytes = 33554432
+; каталог моделей (относительно config.ini)
+models-dir = models
+
+[model]
+name = Qwen4-35B-A3B UD-IQ4_XS
+repo = unsloth/Qwen4-35B-A3B-GGUF
+; файл = путь в репозитории|размер в байтах (0 = не проверять размер)
+file1 = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|20516282464
+file2 = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf|11520258240
+file3 = mmproj-F16.gguf|899283200
+; контрольные суммы (необязательно): file1-sha256 = <hex>
+
+[drafter]
+enable = true
+repo = RadixArk/Qwen4-35B-A3B-Dflash2
+subdir = dflash2
+file1 = model.safetensors|790326352
+file2 = config.json|2072
+file3 = configuration.json|73
+
+[serve]
+host = 127.0.0.1
+port = 8080
+; контекст: auto | число
+ctx = auto
+; квантование KV: seal4, seal2, int8, fp8, ...
+kv-quant = seal4
+; drafter: true/false (использовать ли скачанный DFlash2)
+drafter = true
+; vision через mmproj: true/false
+vision = true
+; держать таблицу эмбеддингов в RAM: true/false
+embed-host = true
+; бюджет VRAM (пусто = auto): например 12gb
+vram-budget =
+; дополнительные аргументы seppia serve (дословно)
+extra =
+"#;
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("не удалось прочитать {}: {e}", path.display()))?;
+        let sections = parse_text(&text);
+
+        let models_dir = match s(&sections, "general", "models-dir") {
+            Some(d) if !d.trim().is_empty() => {
+                let p = Path::new(d.trim());
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    path.parent().unwrap_or(Path::new(".")).join(p)
+                }
+            }
+            _ => path.parent().unwrap_or(Path::new(".")).join("models"),
+        };
+
+        let mirrors_raw = s(&sections, "general", "mirrors")
+            .unwrap_or_else(|| "huggingface,hf-mirror,modelscope".into());
+        let mirrors: Vec<String> = mirrors_raw
+            .split(',')
+            .map(|x| x.trim().to_lowercase())
+            .filter(|x| !x.is_empty())
+            .collect();
+
+        let cfg = Config {
+            base_dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            models_dir,
+            model_name: s(&sections, "model", "name")
+                .unwrap_or_else(|| "модель".to_string()),
+            mirrors: if mirrors.is_empty() {
+                vec!["huggingface".into()]
+            } else {
+                mirrors
+            },
+            connections: s(&sections, "general", "connections")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
+            split: s(&sections, "general", "split")
+                .unwrap_or_else(|| "8M".to_string()),
+            max_tries: s(&sections, "general", "max-tries")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5),
+            reserve_mb: s(&sections, "general", "reserve-mb")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(512),
+            confirm: s(&sections, "general", "confirm")
+                .map(|v| boolean(&v, true))
+                .unwrap_or(true),
+            probe: s(&sections, "general", "probe")
+                .map(|v| boolean(&v, true))
+                .unwrap_or(true),
+            probe_bytes: s(&sections, "general", "probe-bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32 * 1024 * 1024),
+            model: parse_repo(&sections, "model", true),
+            drafter: parse_repo(&sections, "drafter", true),
+            serve: ServeOpts {
+                host: s(&sections, "serve", "host")
+                    .unwrap_or_else(|| "127.0.0.1".to_string()),
+                port: s(&sections, "serve", "port")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8080),
+                ctx: s(&sections, "serve", "ctx")
+                    .unwrap_or_else(|| "auto".to_string()),
+                kv_quant: s(&sections, "serve", "kv-quant")
+                    .unwrap_or_else(|| "seal4".to_string()),
+                drafter: s(&sections, "serve", "drafter")
+                    .map(|v| boolean(&v, true))
+                    .unwrap_or(true),
+                vision: s(&sections, "serve", "vision")
+                    .map(|v| boolean(&v, true))
+                    .unwrap_or(true),
+                embed_host: s(&sections, "serve", "embed-host")
+                    .map(|v| boolean(&v, true))
+                    .unwrap_or(true),
+                vram_budget: s(&sections, "serve", "vram-budget")
+                    .unwrap_or_default(),
+                extra: s(&sections, "serve", "extra").unwrap_or_default(),
+            },
+        };
+
+        if cfg.model.repo.is_empty() || cfg.model.files.is_empty() {
+            return Err(format!(
+                "в {} не заданы [model] repo и файлы",
+                path.display()
+            ));
+        }
+        Ok(cfg)
+    }
+
+    /// локальный путь файла модели/драфтера
+    pub fn local_path(&self, repo: &RepoSpec, f: &FileSpec) -> PathBuf {
+        let name = Path::new(&f.subpath)
+            .file_name()
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or_else(|| f.subpath.clone());
+        match &repo.subdir {
+            Some(sd) => self.models_dir.join(sd).join(name),
+            None => self.models_dir.join(name),
+        }
+    }
+
+    /// первый файл основной модели (шард, который подаётся в serve)
+    pub fn serve_model(&self) -> PathBuf {
+        self.model
+            .files
+            .first()
+            .map(|f| self.local_path(&self.model, f))
+            .unwrap_or_else(|| self.models_dir.clone())
+    }
+
+    pub fn drafter_dir(&self) -> PathBuf {
+        match &self.drafter.subdir {
+            Some(sd) => self.models_dir.join(sd),
+            None => self.models_dir.clone(),
+        }
+    }
+
+    pub fn mmproj(&self) -> Option<PathBuf> {
+        self.model.files.iter().find_map(|f| {
+            Path::new(&f.subpath)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.to_lowercase().starts_with("mmproj"))
+                .map(|_| self.local_path(&self.model, f))
+        })
+    }
+}

@@ -1,0 +1,7 @@
+/target
+/models
+/cache
+/aria2c.exe
+/seppia.exe
+seppia-*.dll
+*.zip
