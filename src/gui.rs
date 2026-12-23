@@ -2,8 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -25,6 +28,7 @@ enum Event {
         repo: String,
         res: Result<Vec<(String, u64)>, String>,
     },
+    Stats(Result<serde_json::Value, String>),
 }
 
 fn fetch_release_tags() -> Vec<String> {
@@ -65,6 +69,21 @@ fn rate(bps: u64) -> String {
     } else {
         format!("{:.1} MiB/s", bps as f64 / MIB as f64)
     }
+}
+
+/// число из JSON по ключу (None если нет/не число)
+fn jnum(v: &serde_json::Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(|x| x.as_f64())
+}
+
+/// строка из JSON по ключу
+fn jstr<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(|x| x.as_str())
+}
+
+/// байты -> «N.N GiB»
+fn gib(b: f64) -> String {
+    format!("{:.1} GiB", b / 1024f64.powi(3))
 }
 
 pub fn run() -> eframe::Result {
@@ -111,6 +130,14 @@ struct App {
     settings_open: bool,
     settings_vals: Vec<(String, String)>,
     avail_flags: Option<HashSet<String>>,
+    // окно статистики seppia (поллинг /v1/stats)
+    stats_open: bool,
+    stats: Option<serde_json::Value>,
+    stats_err: Option<String>,
+    stats_stop: Option<Arc<AtomicBool>>,
+    stats_last: Option<String>,
+    log_follow: bool,
+    log_seen: usize,
 }
 
 impl App {
@@ -139,6 +166,13 @@ impl App {
             settings_open: false,
             settings_vals: Vec::new(),
             avail_flags: None,
+            stats_open: false,
+            stats: None,
+            stats_err: None,
+            stats_stop: None,
+            stats_last: None,
+            log_follow: true,
+            log_seen: 0,
         };
 
         let g = gpu::query();
@@ -223,6 +257,23 @@ impl App {
                     self.refresh_engine();
                 }
                 Event::Releases(list) => self.releases = list,
+                Event::Stats(Ok(v)) => {
+                    // не перерисовываем окно, если данные не изменились
+                    let key = serde_json::to_string(&v).unwrap_or_default();
+                    if self.stats_last.as_deref() != Some(key.as_str()) {
+                        self.stats_last = Some(key);
+                        self.stats = Some(v);
+                        self.stats_err = None;
+                    }
+                }
+                Event::Stats(Err(e)) => {
+                    let key = format!("err:{e}");
+                    if self.stats_last.as_deref() != Some(key.as_str()) {
+                        self.stats_last = Some(key);
+                        self.stats = None;
+                        self.stats_err = Some(e);
+                    }
+                }
                 Event::HfList { repo, res } => {
                     if repo == self.hf_repo.trim() {
                         match res {
@@ -471,6 +522,57 @@ impl App {
         self.push_log("Настройки сохранены в config.ini".into());
     }
 
+    fn open_stats(&mut self) {
+        if self.stats_open {
+            return;
+        }
+        let url = match &self.cfg {
+            Some(cfg) => {
+                let host = if cfg.serve.host.is_empty()
+                    || cfg.serve.host == "0.0.0.0"
+                    || cfg.serve.host == "::"
+                {
+                    "127.0.0.1".to_string()
+                } else {
+                    cfg.serve.host.clone()
+                };
+                format!("http://{host}:{}/v1/stats", cfg.serve.port)
+            }
+            None => {
+                self.push_log("config.ini не загружен".into());
+                return;
+            }
+        };
+        self.stats = None;
+        self.stats_err = None;
+        self.stats_open = true;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stats_stop = Some(stop.clone());
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let res = (|| -> Result<serde_json::Value, String> {
+                    let text = ureq::get(&url)
+                        .timeout(Duration::from_millis(800))
+                        .call()
+                        .map_err(|e| e.to_string())?
+                        .into_string()
+                        .map_err(|e| e.to_string())?;
+                    serde_json::from_str(&text).map_err(|e| e.to_string())
+                })();
+                let _ = tx.send(Event::Stats(res));
+                thread::sleep(Duration::from_millis(1000));
+            }
+        });
+    }
+
+    fn close_stats(&mut self) {
+        if let Some(stop) = self.stats_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.stats_open = false;
+    }
+
     fn start_serve(&mut self) {
         let Some(cfg) = self.cfg.clone() else {
             self.push_log("config.ini не загружен".into());
@@ -615,6 +717,9 @@ impl eframe::App for App {
                 if ui.button("Настройки…").clicked() {
                     self.open_settings();
                 }
+                if ui.button("Статистика").clicked() {
+                    self.open_stats();
+                }
             });
 
             ui.separator();
@@ -733,16 +838,25 @@ impl eframe::App for App {
 
             ui.separator();
 
-            // лог
+            // лог (автоскролл к концу, пока включён «автоскролл лога»)
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.log_follow, "автоскролл лога");
+            });
+            let follow = self.log_follow && self.logs.len() != self.log_seen;
             egui::ScrollArea::vertical()
                 .id_salt("log")
                 .max_height(240.0)
-                .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for l in &self.logs {
                         ui.label(l);
                     }
+                    if follow {
+                        // держим хвост лога в поле зрения (только когда добавились строки)
+                        let tail = ui.add(egui::Label::new("").selectable(false));
+                        tail.scroll_to_me(Some(egui::Align::BOTTOM));
+                    }
                 });
+            self.log_seen = self.logs.len();
         });
 
         // окно настроек serve (только параметры, поддерживаемые версией seppia)
@@ -845,6 +959,251 @@ impl eframe::App for App {
             }
             if close {
                 self.settings_open = false;
+            }
+        }
+
+        // окно статистики seppia (поллинг /v1/stats раз в секунду)
+        if self.stats_open {
+            let mut open = true;
+            let mut do_close = false;
+            egui::Window::new("Статистика seppia")
+                .open(&mut open)
+                .default_size([480.0, 560.0])
+                // фиксированный размер: окно не должно прыгать при смене содержимого
+                .min_size([480.0, 560.0])
+                .max_size([480.0, 560.0])
+                .show(ctx, |ui| {
+                    match &self.stats {
+                        Some(v) => {
+                            let dash = "—";
+                            let d = || dash.to_string();
+                            let g = v.get("gpu").cloned().unwrap_or(serde_json::Value::Null);
+                            let kv = v.get("kv").cloned().unwrap_or(serde_json::Value::Null);
+                            let sys = v.get("system").cloned().unwrap_or(serde_json::Value::Null);
+                            let lr = v.get("last_request").cloned().unwrap_or(serde_json::Value::Null);
+                            let q = v.get("queue").cloned().unwrap_or(serde_json::Value::Null);
+                            let park = v.get("parking").cloned().unwrap_or(serde_json::Value::Null);
+
+                            ui.strong(jstr(v, "model").unwrap_or(dash).to_string());
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                jstr(&g, "name").unwrap_or(dash).to_string(),
+                            );
+                            ui.separator();
+
+                            let ktok = |n: f64| format!("{:.0}k", n / 1000.0);
+                            let row = |ui: &mut egui::Ui, name: &str, val: String| {
+                                ui.label(name);
+                                ui.label(val);
+                                ui.end_row();
+                            };
+                            egui::Grid::new("stats_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    // скорость декода
+                                    row(
+                                        ui,
+                                        "Декод",
+                                        jnum(&lr, "decode_tok_s")
+                                            .map(|s| format!("{s:.1} tok/s"))
+                                            .unwrap_or_else(d),
+                                    );
+                                    row(
+                                        ui,
+                                        "Токенов",
+                                        jnum(&lr, "generated_tokens")
+                                            .map(|t| format!("{t:.0}"))
+                                            .unwrap_or_else(d),
+                                    );
+                                    row(
+                                        ui,
+                                        "TTFT",
+                                        jnum(&lr, "ttft_s").map(|s| format!("{s:.2} s")).unwrap_or_else(d),
+                                    );
+                                    row(
+                                        ui,
+                                        "Elapsed",
+                                        match (jnum(&lr, "ttft_s"), jnum(&lr, "decode_s")) {
+                                            (Some(a), Some(b)) => format!("{:.2} s", a + b),
+                                            _ => d(),
+                                        },
+                                    );
+                                    row(
+                                        ui,
+                                        "Accept",
+                                        jnum(&lr, "spec_tokens_per_round")
+                                            .map(|x| format!("{x:.1}×"))
+                                            .unwrap_or_else(d),
+                                    );
+                                    // GPU
+                                    row(
+                                        ui,
+                                        "GPU",
+                                        jnum(&g, "util_pct").map(|u| format!("{u:.0}%")).unwrap_or_else(d),
+                                    );
+                                    row(
+                                        ui,
+                                        "VRAM",
+                                        match (jnum(&g, "vram_used_bytes"), jnum(&g, "vram_total_bytes")) {
+                                            (Some(u), Some(t)) => format!("{} / {}", gib(u), gib(t)),
+                                            _ => d(),
+                                        },
+                                    );
+                                    row(
+                                        ui,
+                                        "Питание",
+                                        match (jnum(&g, "power_w"), jnum(&g, "power_limit_w")) {
+                                            (Some(p), Some(l)) => format!("{p:.0} / {l:.0} Вт"),
+                                            _ => d(),
+                                        },
+                                    );
+                                    row(
+                                        ui,
+                                        "Темп.",
+                                        jnum(&g, "temp_c").map(|t| format!("{t:.0}°C")).unwrap_or_else(d),
+                                    );
+                                    // KV и движок
+                                    row(
+                                        ui,
+                                        "KV",
+                                        match (jnum(&kv, "used_tokens"), jnum(&kv, "max_tokens")) {
+                                            (Some(u), Some(m)) => format!("{} / {}", ktok(u), ktok(m)),
+                                            _ => d(),
+                                        },
+                                    );
+                                    if let Some(f) = jstr(&kv, "format") {
+                                        row(ui, "KV формат", f.to_string());
+                                    }
+                                    let prec = jstr(v, "precision").or_else(|| jstr(v, "dense"));
+                                    if let Some(p) = prec {
+                                        row(ui, "Движок", p.to_string());
+                                    }
+                                    row(
+                                        ui,
+                                        "Prefill",
+                                        jnum(&lr, "prefill_tok_s")
+                                            .map(|s| format!("{s:.0} tok/s"))
+                                            .unwrap_or_else(d),
+                                    );
+                                    let dk = v.get("drafter").and_then(|x| x.get("kind")).and_then(|k| k.as_str());
+                                    if let Some(k) = dk {
+                                        let per = jnum(&lr, "spec_tokens_per_round")
+                                            .map(|x| format!("{k} · {x:.2}/rnd"))
+                                            .unwrap_or_else(|| k.to_string());
+                                        row(ui, "Spec", per);
+                                    }
+                                    if let Some(r) = jstr(&lr, "reuse") {
+                                        let n = jnum(&lr, "reused_tokens")
+                                            .map(|x| format!(" ({})", ktok(x)))
+                                            .unwrap_or_default();
+                                        row(ui, "Reuse", format!("{r}{n}"));
+                                    }
+                                    {
+                                        let mut parts: Vec<String> = Vec::new();
+                                        if let Some(h) = park.get("host") {
+                                            if let (Some(sl), Some(b)) = (
+                                                h.get("slots_used").and_then(|x| x.as_f64()),
+                                                h.get("used_bytes").and_then(|x| x.as_f64()),
+                                            ) {
+                                                parts.push(format!("{} ({})", sl as u32, gib(b)));
+                                            }
+                                        }
+                                        if let Some(dsk) = park.get("disk") {
+                                            if let Some(sl) = dsk.get("slots_used").and_then(|x| x.as_f64()) {
+                                                parts.push(format!("disk {}", sl as u32));
+                                            }
+                                        }
+                                        if !parts.is_empty() {
+                                            row(ui, "Park", parts.join(" · "));
+                                        }
+                                    }
+                                    row(
+                                        ui,
+                                        "Vision",
+                                        if v.get("has_vision").and_then(|x| x.as_bool()) == Some(true) {
+                                            "вкл".to_string()
+                                        } else {
+                                            "выкл".to_string()
+                                        },
+                                    );
+                                    // очередь и система
+                                    row(
+                                        ui,
+                                        "Очередь",
+                                        format!(
+                                            "{} run · {} wait",
+                                            jnum(&q, "running").unwrap_or(0.0) as u32,
+                                            jnum(&q, "waiting").unwrap_or(0.0) as u32
+                                        ),
+                                    );
+                                    row(
+                                        ui,
+                                        "CPU",
+                                        jnum(&sys, "cpu_pct").map(|c| format!("{c:.0}%")).unwrap_or_else(d),
+                                    );
+                                    row(
+                                        ui,
+                                        "RAM",
+                                        match (jnum(&sys, "ram_used_bytes"), jnum(&sys, "ram_total_bytes")) {
+                                            (Some(u), Some(t)) => format!("{} / {}", gib(u), gib(t)),
+                                            _ => d(),
+                                        },
+                                    );
+                                    if jnum(&sys, "swap_total_bytes").unwrap_or(0.0) > 0.0 {
+                                        row(
+                                            ui,
+                                            "Swap",
+                                            match (jnum(&sys, "swap_used_bytes"), jnum(&sys, "swap_total_bytes")) {
+                                                (Some(u), Some(t)) => format!("{} / {}", gib(u), gib(t)),
+                                                _ => d(),
+                                            },
+                                        );
+                                    }
+                                });
+
+                            ui.separator();
+                            egui::CollapsingHeader::new("JSON")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("stats_json")
+                                        .max_height(260.0)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        serde_json::to_string_pretty(v)
+                                                            .unwrap_or_default(),
+                                                    )
+                                                    .monospace(),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                        }
+                        None => {
+                            let msg = self
+                                .stats_err
+                                .clone()
+                                .unwrap_or_else(|| "ожидание ответа сервера...".into());
+                            ui.colored_label(egui::Color32::GOLD, format!("сервер не отвечает: {msg}"));
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                "убедитесь, что seppia serve запущен (кнопка «Запустить serve»)",
+                            );
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Закрыть").clicked() {
+                            do_close = true;
+                        }
+                    });
+                });
+            if !open || do_close {
+                self.close_stats();
             }
         }
     }
