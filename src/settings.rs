@@ -197,6 +197,42 @@ pub fn save_serve(path: &Path, updates: &[(&str, String)]) -> std::io::Result<()
     std::fs::write(path, out)
 }
 
+/// Точечная запись одного ключа произвольной секции (ключ дописывается
+/// в конец секции, если его ещё нет). Комментарии и остальные строки сохраняются.
+pub fn set_key(path: &Path, section: &str, key: &str, value: &str) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+
+    let header = format!("[{section}]");
+    let sec = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case(&header))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("нет секции [{section}]"))
+        })?;
+    let end = lines[sec + 1..]
+        .iter()
+        .position(|l| l.trim().starts_with('['))
+        .map(|p| sec + 1 + p)
+        .unwrap_or(lines.len());
+
+    for i in (sec + 1)..end {
+        let t = lines[i].trim();
+        if t.starts_with(';') || t.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                lines[i] = format!("{key} = {value}");
+                std::fs::write(path, lines.join("\r\n") + "\r\n")?;
+                return Ok(());
+            }
+        }
+    }
+    lines.insert(end, format!("{key} = {value}"));
+    std::fs::write(path, lines.join("\r\n") + "\r\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

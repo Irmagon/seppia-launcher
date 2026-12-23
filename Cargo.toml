@@ -10,6 +10,7 @@ zip = "2"
 sha2 = "0.10"
 hex = "0.4"
 eframe = "0.29"
+rfd = "0.15"
 
 [profile.release]
 strip = true

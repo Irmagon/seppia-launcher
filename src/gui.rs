@@ -573,6 +573,26 @@ impl App {
         self.stats_open = false;
     }
 
+    /// Выбор каталога с уже скачанными моделями (запись models-dir в config.ini).
+    fn pick_models_dir(&mut self) {
+        let Some(p) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        if let Err(e) = settings::set_key(&self.cfg_path, "general", "models-dir", &p.display().to_string())
+        {
+            self.push_log(format!("ОШИБКА записи config.ini: {e}"));
+            return;
+        }
+        match config::Config::load(&self.cfg_path) {
+            Ok(c) => {
+                self.cfg = Some(c);
+                self.refresh_files();
+                self.push_log(format!("Каталог моделей: {}", p.display()));
+            }
+            Err(e) => self.push_log(format!("Ошибка config.ini: {e}")),
+        }
+    }
+
     fn start_serve(&mut self) {
         let Some(cfg) = self.cfg.clone() else {
             self.push_log("config.ini не загружен".into());
@@ -714,6 +734,9 @@ impl eframe::App for App {
                         .args(["/C", "start", "", self.cfg_path.to_string_lossy().as_ref()])
                         .spawn();
                 }
+                if ui.button("Каталог моделей…").clicked() {
+                    self.pick_models_dir();
+                }
                 if ui.button("Настройки…").clicked() {
                     self.open_settings();
                 }
@@ -750,6 +773,14 @@ impl eframe::App for App {
             }
 
             ui.separator();
+
+            // каталог моделей
+            if let Some(cfg) = &self.cfg {
+                ui.colored_label(
+                    egui::Color32::GRAY,
+                    format!("Каталог моделей: {}", cfg.models_dir.display()),
+                );
+            }
 
             // таблица файлов
             egui::Grid::new("files")
