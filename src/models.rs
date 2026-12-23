@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::aria;
 use crate::config::{Config, FileSpec};
 
+#[derive(Clone)]
 pub struct Item {
     pub repo: String,
     pub spec: FileSpec,
@@ -42,6 +43,8 @@ pub enum ItemState {
     Ok,
     Missing,
     SizeMismatch,
+    /// файл есть в каталоге, но не описан в config.ini
+    Foreign,
 }
 
 pub fn item_state(local: &Path, spec: &FileSpec) -> ItemState {
@@ -88,7 +91,7 @@ pub fn human(bytes: u64) -> String {
 }
 
 #[cfg(windows)]
-mod win {
+pub mod win {
     use std::path::Path;
 
     #[link(name = "kernel32")]

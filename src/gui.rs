@@ -118,7 +118,7 @@ struct App {
     busy: bool,
     logs: Vec<String>,
     progress: Option<(String, u64, u64, u64)>,
-    files: Vec<(String, u64, models::ItemState)>,
+    files: Vec<(String, u64, models::ItemState, Kind)>,
     child: Option<Child>,
     // выбор файлов HF
     hf_repo: String,
@@ -126,6 +126,14 @@ struct App {
     hf_list_repo: String,
     hf_selected: HashSet<String>,
     hf_sizes: HashMap<String, u64>,
+    /// отмеченные файлы моделей (чекбоксы в таблице): из них выбирается serve-модель
+    model_sel: HashSet<String>,
+    /// какие файлы уже встречались (для сохранения отметок при refresh)
+    model_seen: HashSet<String>,
+    /// выбранный тип каталога в комбобоксе: 0 модель, 1 драфтер, 2 mmproj
+    dir_kind_sel: usize,
+    /// окно подтверждения загрузки
+    confirm: Option<Confirm>,
     // окно настроек serve
     settings_open: bool,
     settings_vals: Vec<(String, String)>,
@@ -163,6 +171,10 @@ impl App {
             hf_list_repo: String::new(),
             hf_selected: HashSet::new(),
             hf_sizes: HashMap::new(),
+            model_sel: HashSet::new(),
+            model_seen: HashSet::new(),
+            dir_kind_sel: 0,
+            confirm: None,
             settings_open: false,
             settings_vals: Vec::new(),
             avail_flags: None,
@@ -225,16 +237,66 @@ impl App {
     fn refresh_files(&mut self) {
         self.files.clear();
         if let Some(cfg) = &self.cfg {
-            for it in models::collect(cfg) {
-                let name = it
-                    .local
-                    .file_name()
-                    .map(|x| x.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                self.files
-                    .push((name, it.spec.size, models::item_state(&it.local, &it.spec)));
+            // ожидаемые размеры из config.ini — для статуса known-файлов
+            let specs: std::collections::HashMap<String, u64> = models::collect(cfg)
+                .iter()
+                .map(|it| {
+                    (
+                        it.local
+                            .file_name()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        it.spec.size,
+                    )
+                })
+                .collect();
+            // список — файлы трёх каталогов (модель/драфтер/mmproj), без подкаталогов
+            let ddir = cfg.drafter_dir();
+            let mdir = cfg.mmproj_dir();
+            let mut roots: Vec<(std::path::PathBuf, Kind)> =
+                vec![(cfg.models_dir.clone(), Kind::Model)];
+            if ddir != cfg.models_dir {
+                roots.push((ddir.clone(), Kind::Drafter));
+            }
+            if mdir != cfg.models_dir && mdir != ddir {
+                roots.push((mdir.clone(), Kind::Mmproj));
+            }
+            let mut v: Vec<(String, u64, Kind)> = Vec::new();
+            for (root, kind) in &roots {
+                let mut files: Vec<(String, u64)> = Vec::new();
+                walk_files(root, root, &mut files);
+                files.sort();
+                for (name, size) in files {
+                    let base = name.to_lowercase();
+                    let k = if base.starts_with("mmproj") {
+                        Kind::Mmproj
+                    } else {
+                        *kind
+                    };
+                    v.push((name, size, k));
+                }
+            }
+            v.sort();
+            for (name, size, k) in v {
+                let st = match specs.get(&name) {
+                    Some(exp) if *exp == size => models::ItemState::Ok,
+                    Some(_) => models::ItemState::SizeMismatch,
+                    None => models::ItemState::Foreign,
+                };
+                self.files.push((name, size, st, k));
             }
         }
+        // отметки чекбоксов: новые файлы отмечены по умолчанию, состояние
+        // ранее известных сохраняется (снятые остаются снятыми)
+        let mut next = HashSet::new();
+        for (name, _, _, _) in &self.files {
+            let known = self.model_seen.contains(name);
+            self.model_seen.insert(name.clone());
+            if !known || self.model_sel.contains(name) {
+                next.insert(name.clone());
+            }
+        }
+        self.model_sel = next;
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -327,6 +389,51 @@ impl App {
             self.push_log("config.ini не загружен".into());
             return;
         };
+        let miss = models::missing(&cfg);
+        if miss.is_empty() {
+            self.push_log("Все файлы модели на месте".into());
+            return;
+        }
+        let total: u64 = miss.iter().map(|m| m.spec.size).sum();
+        let free = models::win::free_bytes(&cfg.models_dir);
+        self.confirm = Some(Confirm {
+            items: miss,
+            total,
+            free,
+        });
+    }
+
+    fn download_selected(&mut self) {
+        let Some(cfg) = self.cfg.clone() else {
+            self.push_log("config.ini не загружен".into());
+            return;
+        };
+        if self.hf_selected.is_empty() {
+            return;
+        }
+        let selected: Vec<String> = self.hf_selected.iter().cloned().collect();
+        let sizes = self.hf_sizes.clone();
+        let items = match hf_items(&cfg, selected, sizes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.push_log(format!("ОШИБКА: {e}"));
+                return;
+            }
+        };
+        let total: u64 = items.iter().map(|i| i.spec.size).sum();
+        let free = models::win::free_bytes(&cfg.models_dir);
+        self.confirm = Some(Confirm {
+            items,
+            total,
+            free,
+        });
+    }
+
+    /// Запуск загрузки подготовленных файлов в каталог моделей.
+    fn start_download(&mut self, items: Vec<models::Item>) {
+        let Some(cfg) = self.cfg.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         let dir = self.dir.clone();
         self.busy = true;
@@ -337,35 +444,9 @@ impl App {
             };
             let prog_tx = tx.clone();
             let res = (|| -> Result<String, String> {
-                let miss = models::missing(&cfg);
-                if miss.is_empty() {
-                    return Ok("Все файлы модели на месте".into());
-                }
-                let total: u64 = miss.iter().map(|m| m.spec.size).sum();
-                log(format!(
-                    "Нужно скачать {} файл(ов), ~{}",
-                    miss.len(),
-                    models::human(total)
-                ));
-                models::check_space(&cfg, total, &mut log)?;
-                if cfg.probe {
-                    let probes = models::probe(&cfg, &mut log);
-                    if let Some((best, speed)) = probes.first() {
-                        if *speed > 0 {
-                            log(format!(
-                                "Зеркала по скорости: {} (лучшее: {best})",
-                                probes
-                                    .iter()
-                                    .map(|(m, _)| m.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" > ")
-                            ));
-                        }
-                    }
-                }
                 let aria_path = aria::ensure(&dir, &mut log)?;
-                let n = miss.len();
-                models::download_all(&aria_path, &cfg, &miss, &mut log, &mut |i, d, t, s| {
+                let n = items.len();
+                models::download_all(&aria_path, &cfg, &items, &mut log, &mut |i, d, t, s| {
                     let _ = prog_tx.send(Event::Progress {
                         label: format!("файл {i}/{n}"),
                         cur: d,
@@ -373,7 +454,7 @@ impl App {
                         speed: s,
                     });
                 })?;
-                Ok("Загрузка завершена".into())
+                Ok(format!("Загрузка завершена: {n} файл(ов)"))
             })();
             let _ = tx.send(Event::Done(res));
         });
@@ -392,74 +473,6 @@ impl App {
                 repo: repo_for_event,
                 res,
             });
-        });
-    }
-
-    fn download_selected(&mut self) {
-        let Some(cfg) = self.cfg.clone() else {
-            self.push_log("config.ini не загружен".into());
-            return;
-        };
-        if self.hf_selected.is_empty() {
-            return;
-        }
-        let selected: Vec<String> = self.hf_selected.iter().cloned().collect();
-        let sizes = self.hf_sizes.clone();
-        let tx = self.tx.clone();
-        let dir = self.dir.clone();
-        self.busy = true;
-        self.progress = None;
-        thread::spawn(move || {
-            let mut log = |s: String| {
-                let _ = tx.send(Event::Log(s));
-            };
-            let prog_tx = tx.clone();
-            let res = (|| -> Result<String, String> {
-                let aria_path = aria::ensure(&dir, &mut log)?;
-                let mut keys: Vec<&String> = selected.iter().collect();
-                keys.sort();
-                let mut entries: Vec<(String, String)> = Vec::new();
-                for key in keys {
-                    let (repo, path) =
-                        key.split_once('|').ok_or_else(|| format!("ключ: {key}"))?;
-                    entries.push((repo.to_string(), path.to_string()));
-                }
-                // унифицируем имена шардов (база у шарда с наименьшим номером)
-                let mut names: Vec<String> = entries
-                    .iter()
-                    .map(|(_, p)| {
-                        std::path::Path::new(p)
-                            .file_name()
-                            .map(|x| x.to_string_lossy().to_string())
-                            .unwrap_or_else(|| p.clone())
-                    })
-                    .collect();
-                models::normalize_shard_names(&mut names);
-                let mut items = Vec::new();
-                for ((repo, path), name) in entries.into_iter().zip(names) {
-                    let size = sizes.get(&format!("{repo}|{path}")).copied().unwrap_or(0);
-                    items.push(models::Item {
-                        repo,
-                        spec: FileSpec {
-                            subpath: path,
-                            size,
-                            sha256: None,
-                        },
-                        local: cfg.models_dir.join(name),
-                    });
-                }
-                let n = items.len();
-                models::download_all(&aria_path, &cfg, &items, &mut log, &mut |i, d, t, s| {
-                    let _ = prog_tx.send(Event::Progress {
-                        label: format!("файл {i}/{n}"),
-                        cur: d,
-                        total: t,
-                        speed: s,
-                    });
-                })?;
-                Ok(format!("Скачано выбранных файлов: {n}"))
-            })();
-            let _ = tx.send(Event::Done(res));
         });
     }
 
@@ -573,12 +586,12 @@ impl App {
         self.stats_open = false;
     }
 
-    /// Выбор каталога с уже скачанными моделями (запись models-dir в config.ini).
-    fn pick_models_dir(&mut self) {
+    /// выбор каталога (models-dir / drafter-dir / mmproj-dir) через нативный диалог
+    fn pick_dir(&mut self, key: &str) {
         let Some(p) = rfd::FileDialog::new().pick_folder() else {
             return;
         };
-        if let Err(e) = settings::set_key(&self.cfg_path, "general", "models-dir", &p.display().to_string())
+        if let Err(e) = settings::set_key(&self.cfg_path, "general", key, &p.display().to_string())
         {
             self.push_log(format!("ОШИБКА записи config.ini: {e}"));
             return;
@@ -587,7 +600,7 @@ impl App {
             Ok(c) => {
                 self.cfg = Some(c);
                 self.refresh_files();
-                self.push_log(format!("Каталог моделей: {}", p.display()));
+                self.push_log(format!("{key} = {}", p.display()));
             }
             Err(e) => self.push_log(format!("Ошибка config.ini: {e}")),
         }
@@ -603,22 +616,32 @@ impl App {
             self.push_log("seppia.exe не найден — сначала установите движки".into());
             return;
         }
-        if !models::missing(&cfg).is_empty() {
+        // не хватает только отмеченных чекбоксами файлов
+        let miss: Vec<&str> = self
+            .files
+            .iter()
+            .filter(|(n, _, st, _)| {
+                self.model_sel.contains(n) && !matches!(st, models::ItemState::Ok)
+            })
+            .map(|(n, _, _, _)| n.as_str())
+            .collect();
+        if !miss.is_empty() {
             self.push_log(format!(
-                "Не хватает файлов модели: {} — сначала скачайте модели",
-                models::status_line(&cfg)
+                "Не хватает отмеченных файлов: {} — сначала скачайте модели",
+                miss.join(", ")
             ));
             return;
         }
-        if !launch::resolve_serve_model(&cfg).is_file() {
+        let serve_model = launch::resolve_serve_model_sel(&cfg, &self.model_sel);
+        if !serve_model.is_file() {
             self.push_log(format!(
                 "Основной файл модели не найден: {}",
-                launch::resolve_serve_model(&cfg).display()
+                serve_model.display()
             ));
             return;
         }
 
-        let args = launch::build_args(&cfg);
+        let args = launch::build_args(&cfg, Some(&self.model_sel));
         self.push_log(format!("Запуск: {} {}", seppia.display(), args.join(" ")));
         let mut serve_cmd = Command::new(&seppia);
         serve_cmd
@@ -664,6 +687,80 @@ impl App {
             let _ = c.wait();
             self.push_log("seppia serve остановлен".into());
         }
+    }
+}
+
+/// Подтверждение загрузки: файлы, общий объём, свободное место на диске.
+#[derive(Clone)]
+struct Confirm {
+    items: Vec<models::Item>,
+    total: u64,
+    free: Option<u64>,
+}
+
+/// Тип файла: модель / драфтер / mmproj.
+#[derive(PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
+enum Kind {
+    Model,
+    Drafter,
+    Mmproj,
+}
+/// Подготовка списка файлов для загрузки из выбора HF (с унификацией имён шардов).
+fn hf_items(
+    cfg: &config::Config,
+    selected: Vec<String>,
+    sizes: HashMap<String, u64>,
+) -> Result<Vec<models::Item>, String> {
+    let mut keys: Vec<&String> = selected.iter().collect();
+    keys.sort();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for key in keys {
+        let (repo, path) = key.split_once('|').ok_or_else(|| format!("ключ: {key}"))?;
+        entries.push((repo.to_string(), path.to_string()));
+    }
+    let mut names: Vec<String> = entries
+        .iter()
+        .map(|(_, p)| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|x| x.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.clone())
+        })
+        .collect();
+    models::normalize_shard_names(&mut names);
+    let mut items = Vec::new();
+    for ((repo, path), name) in entries.into_iter().zip(names) {
+        let size = sizes.get(&format!("{repo}|{path}")).copied().unwrap_or(0);
+        items.push(models::Item {
+            repo,
+            spec: FileSpec {
+                subpath: path,
+                size,
+                sha256: None,
+            },
+            local: cfg.models_dir.join(name),
+        });
+    }
+    Ok(items)
+}
+
+/// Собирает файлы каталога верхнего уровня (подкаталоги не обходятся).
+fn walk_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Ok(m) = e.metadata() else { continue };
+        if !m.is_file() {
+            continue;
+        }
+        let rel = e
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(&e.path())
+            .to_string_lossy()
+            .to_string();
+        out.push((rel, m.len()));
     }
 }
 
@@ -734,9 +831,36 @@ impl eframe::App for App {
                         .args(["/C", "start", "", self.cfg_path.to_string_lossy().as_ref()])
                         .spawn();
                 }
-                if ui.button("Каталог моделей…").clicked() {
-                    self.pick_models_dir();
-                }
+                ui.horizontal(|ui| {
+                    ui.label("Каталог:");
+                    let mut picked: Option<&'static str> = None;
+                    egui::ComboBox::from_id_salt("dir_kind")
+                        .selected_text(match self.dir_kind_sel {
+                            1 => "драфтер",
+                            2 => "mmproj",
+                            _ => "модель",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (i, (label, key)) in [
+                                ("модель", "models-dir"),
+                                ("драфтер", "drafter-dir"),
+                                ("mmproj", "mmproj-dir"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                if ui
+                                    .selectable_value(&mut self.dir_kind_sel, i, label)
+                                    .clicked()
+                                {
+                                    picked = Some(key);
+                                }
+                            }
+                        });
+                    if let Some(key) = picked {
+                        self.pick_dir(key);
+                    }
+                });
                 if ui.button("Настройки…").clicked() {
                     self.open_settings();
                 }
@@ -778,27 +902,51 @@ impl eframe::App for App {
             if let Some(cfg) = &self.cfg {
                 ui.colored_label(
                     egui::Color32::GRAY,
-                    format!("Каталог моделей: {}", cfg.models_dir.display()),
+                    format!(
+                        "Каталоги — модель: {} | драфтер: {} | mmproj: {}",
+                        cfg.models_dir.display(),
+                        cfg.drafter_dir().display(),
+                        cfg.mmproj_dir().display()
+                    ),
                 );
             }
 
             // таблица файлов
             egui::Grid::new("files")
-                .num_columns(3)
+                .num_columns(5)
                 .striped(true)
                 .spacing([24.0, 4.0])
                 .show(ui, |ui| {
+                    ui.strong("выбор");
+                    ui.strong("тип");
                     ui.strong("файл");
                     ui.strong("размер");
                     ui.strong("статус");
                     ui.end_row();
-                    for (name, size, st) in &self.files {
+                    let count = self.files.len();
+                    for i in 0..count {
+                        let (name, size, st, kind) = self.files[i].clone();
+                        let mut checked = self.model_sel.contains(&name);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                self.model_sel.insert(name.clone());
+                            } else {
+                                self.model_sel.remove(&name);
+                            }
+                        }
+                        let (col, txt) = match kind {
+                            Kind::Model => (egui::Color32::LIGHT_BLUE, "модель"),
+                            Kind::Drafter => (egui::Color32::GOLD, "драфтер"),
+                            Kind::Mmproj => (egui::Color32::from_rgb(190, 110, 220), "mmproj"),
+                        };
+                        ui.colored_label(col, txt);
                         ui.label(name);
-                        ui.label(models::human(*size));
+                        ui.label(models::human(size));
                         let (col, txt) = match st {
                             models::ItemState::Ok => (egui::Color32::DARK_GREEN, "OK"),
                             models::ItemState::Missing => (egui::Color32::DARK_RED, "нет"),
                             models::ItemState::SizeMismatch => (egui::Color32::GOLD, "размер не совпал"),
+                            models::ItemState::Foreign => (egui::Color32::GRAY, "—"),
                         };
                         ui.colored_label(col, txt);
                         ui.end_row();
@@ -889,6 +1037,64 @@ impl eframe::App for App {
                 });
             self.log_seen = self.logs.len();
         });
+
+        // окно подтверждения загрузки: объём, свободное место, список файлов
+        if let Some(dlg) = self.confirm.clone() {
+            let mut go = false;
+            let mut cancel = false;
+            let enough = dlg.free.map(|f| f >= dlg.total).unwrap_or(true);
+            egui::Window::new("Подтверждение загрузки")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("confirm_files")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for it in &dlg.items {
+                                let name = it
+                                    .local
+                                    .file_name()
+                                    .map(|x| x.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                ui.label(format!("{name} — {}", models::human(it.spec.size)));
+                            }
+                        });
+                    ui.separator();
+                    ui.strong(format!("Всего к загрузке: {}", models::human(dlg.total)));
+                    if let Some(f) = dlg.free {
+                        ui.colored_label(
+                            egui::Color32::GRAY,
+                            format!("Свободно на диске: {}", models::human(f)),
+                        );
+                    }
+                    if !enough {
+                        ui.colored_label(
+                            egui::Color32::DARK_RED,
+                            "Недостаточно места на диске — освободите место",
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(enough, egui::Button::new("Скачать"))
+                            .clicked()
+                        {
+                            go = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if go {
+                self.confirm = None;
+                self.start_download(dlg.items);
+            }
+            if cancel {
+                self.confirm = None;
+            }
+        }
 
         // окно настроек serve (только параметры, поддерживаемые версией seppia)
         if self.settings_open {

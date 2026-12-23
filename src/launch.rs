@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,10 +29,51 @@ pub fn resolve_serve_model(cfg: &Config) -> PathBuf {
     cfg.serve_model()
 }
 
+/// Какой файл модели отдавать в serve с учётом выбора пользователя:
+/// первый отмеченный шард split-GGUF, иначе первый отмеченный .gguf,
+/// иначе — fallback к resolve_serve_model.
+pub fn resolve_serve_model_sel(cfg: &Config, sel: &HashSet<String>) -> PathBuf {
+    if let Ok(entries) = std::fs::read_dir(&cfg.models_dir) {
+        let mut shard: Option<PathBuf> = None;
+        let mut any: Option<PathBuf> = None;
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !sel.contains(&name) {
+                continue;
+            }
+            let ln = name.to_lowercase();
+            if !ln.ends_with(".gguf") {
+                continue;
+            }
+            if ln.contains("-00001-of-") {
+                let better = shard
+                    .as_ref()
+                    .map(|f| name < f.file_name().unwrap().to_string_lossy().to_string())
+                    .unwrap_or(true);
+                if better {
+                    shard = Some(e.path());
+                }
+            } else if any.is_none() {
+                any = Some(e.path());
+            }
+        }
+        if let Some(p) = shard {
+            return p;
+        }
+        if let Some(p) = any {
+            return p;
+        }
+    }
+    resolve_serve_model(cfg)
+}
+
 /// Сборка аргументов `seppia serve ...`
-pub fn build_args(cfg: &Config) -> Vec<String> {
-    let mut args: Vec<String> =
-        vec!["serve".into(), resolve_serve_model(cfg).display().to_string()];
+pub fn build_args(cfg: &Config, sel: Option<&HashSet<String>>) -> Vec<String> {
+    let model = match sel {
+        Some(s) => resolve_serve_model_sel(cfg, s),
+        None => resolve_serve_model(cfg),
+    };
+    let mut args: Vec<String> = vec!["serve".into(), model.display().to_string()];
 
     args.push("--quant".into());
     args.push(format!("kv={}", cfg.serve.kv_quant));
@@ -93,7 +135,7 @@ pub fn build_args(cfg: &Config) -> Vec<String> {
 }
 
 pub fn run(seppia: &Path, cfg: &Config) -> std::io::Result<std::process::ExitStatus> {
-    let args = build_args(cfg);
+    let args = build_args(cfg, None);
     println!("[launcher] {} {}", seppia.display(), args.join(" "));
     Command::new(seppia)
         .args(&args)

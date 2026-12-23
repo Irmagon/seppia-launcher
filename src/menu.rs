@@ -137,6 +137,7 @@ fn print_status(cfg: &Config, exe_dir: &Path) {
             models::ItemState::Ok => "OK    ",
             models::ItemState::SizeMismatch => "РАЗМЕР ",
             models::ItemState::Missing => "НЕТ   ",
+            models::ItemState::Foreign => "ФАЙЛ  ",
         };
         println!(
             "{mark} {} ({})",
@@ -173,7 +174,7 @@ fn do_launch(cfg: &Config, exe_dir: &Path) {
         return;
     }
 
-    let args = launch::build_args(cfg);
+    let args = launch::build_args(cfg, None);
     println!("\nКоманда:");
     println!("  {} {}", seppia.display(), args.join(" "));
     if !ask("\nЗапустить?", true) {

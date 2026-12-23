@@ -38,6 +38,10 @@ pub struct ServeOpts {
 pub struct Config {
     pub base_dir: PathBuf,
     pub models_dir: PathBuf,
+    /// override каталога драфтера (None = models-dir/subdir)
+    pub drafter_dir: Option<PathBuf>,
+    /// override каталога mmproj (None = models-dir)
+    pub mmproj_dir: Option<PathBuf>,
     pub model_name: String,
     pub mirrors: Vec<String>,
     pub connections: u32,
@@ -280,9 +284,24 @@ impl Config {
             .filter(|x| !x.is_empty())
             .collect();
 
+        let opt_dir = |key: &str| -> Option<PathBuf> {
+            s(&sections, "general", key)
+                .filter(|d| !d.trim().is_empty())
+                .map(|d| {
+                    let p = Path::new(d.trim());
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        path.parent().unwrap_or(Path::new(".")).join(p)
+                    }
+                })
+        };
+
         let cfg = Config {
             base_dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
             models_dir,
+            drafter_dir: opt_dir("drafter-dir"),
+            mmproj_dir: opt_dir("mmproj-dir"),
             model_name: s(&sections, "model", "name")
                 .unwrap_or_else(|| "модель".to_string()),
             mirrors: if mirrors.is_empty() {
@@ -385,19 +404,29 @@ impl Config {
     }
 
     pub fn drafter_dir(&self) -> PathBuf {
+        if let Some(p) = &self.drafter_dir {
+            return p.clone();
+        }
         match &self.drafter.subdir {
             Some(sd) => self.models_dir.join(sd),
             None => self.models_dir.clone(),
         }
     }
 
+    pub fn mmproj_dir(&self) -> PathBuf {
+        self.mmproj_dir
+            .clone()
+            .unwrap_or_else(|| self.models_dir.clone())
+    }
+
     pub fn mmproj(&self) -> Option<PathBuf> {
-        self.model.files.iter().find_map(|f| {
-            Path::new(&f.subpath)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| n.to_lowercase().starts_with("mmproj"))
-                .map(|_| self.local_path(&self.model, f))
-        })
+        let entries = fs::read_dir(self.mmproj_dir()).ok()?;
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("mmproj") && name.ends_with(".gguf") {
+                return Some(e.path());
+            }
+        }
+        None
     }
 }
