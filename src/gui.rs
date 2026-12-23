@@ -1,0 +1,679 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x08000000;
+
+use eframe::egui;
+
+use crate::config::FileSpec;
+use crate::{aria, config, engine, gpu, hf, launch, models};
+
+enum Event {
+    Log(String),
+    Progress { label: String, cur: u64, total: u64, speed: u64 },
+    Done(Result<String, String>),
+    Releases(Vec<String>),
+    HfList {
+        repo: String,
+        res: Result<Vec<(String, u64)>, String>,
+    },
+}
+
+fn fetch_release_tags() -> Vec<String> {
+    let resp = ureq::get("https://api.github.com/repos/sfumato-ai/seppia/releases?per_page=30")
+        .set("User-Agent", "seppia-launcher/0.1")
+        .timeout(std::time::Duration::from_secs(20))
+        .call();
+    let Ok(resp) = resp else {
+        return Vec::new();
+    };
+    let Ok(text) = resp.into_string() else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["tag_name"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn rate(bps: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = MIB * 1024;
+    if bps >= GIB {
+        format!("{:.1} GiB/s", bps as f64 / GIB as f64)
+    } else {
+        format!("{:.1} MiB/s", bps as f64 / MIB as f64)
+    }
+}
+
+pub fn run() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 700.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_title("Sepia Launcher"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Sepia Launcher",
+        opts,
+        Box::new(|_cc| {
+            Ok::<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>>(Box::new(
+                App::new(),
+            ))
+        }),
+    )
+}
+
+struct App {
+    dir: PathBuf,
+    cfg_path: PathBuf,
+    cfg: Option<config::Config>,
+    gpu_line: String,
+    engine_line: String,
+    releases: Vec<String>,
+    engine_version: Option<String>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    busy: bool,
+    logs: Vec<String>,
+    progress: Option<(String, u64, u64, u64)>,
+    files: Vec<(String, u64, models::ItemState)>,
+    child: Option<Child>,
+    // выбор файлов HF
+    hf_repo: String,
+    hf_list: Vec<(String, u64)>,
+    hf_list_repo: String,
+    hf_selected: HashSet<String>,
+    hf_sizes: HashMap<String, u64>,
+}
+
+impl App {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App {
+            dir: exe_dir(),
+            cfg_path: config::locate(),
+            cfg: None,
+            gpu_line: String::new(),
+            engine_line: String::new(),
+            releases: Vec::new(),
+            engine_version: None,
+            tx,
+            rx,
+            busy: false,
+            logs: Vec::new(),
+            progress: None,
+            files: Vec::new(),
+            child: None,
+            hf_repo: "unsloth/Qwen4-35B-A3B-GGUF".to_string(),
+            hf_list: Vec::new(),
+            hf_list_repo: String::new(),
+            hf_selected: HashSet::new(),
+            hf_sizes: HashMap::new(),
+        };
+
+        let g = gpu::query();
+        app.gpu_line = match (&g.name, &g.driver) {
+            (Some(name), Some(drv)) => format!(
+                "GPU: {name}, драйвер {drv}, VRAM {} MiB (свободно {} MiB)",
+                g.mem_total_mib.unwrap_or(0),
+                g.mem_free_mib.unwrap_or(0)
+            ),
+            _ => "GPU: nvidia-smi не ответил".to_string(),
+        };
+
+        match config::Config::load(&app.cfg_path) {
+            Ok(c) => {
+                app.cfg = Some(c);
+                app.refresh_files();
+            }
+            Err(e) => app.push_log(format!("Ошибка config.ini: {e}")),
+        }
+        app.refresh_engine();
+
+        // список релизов seppia в фоне
+        let tx2 = app.tx.clone();
+        thread::spawn(move || {
+            let _ = tx2.send(Event::Releases(fetch_release_tags()));
+        });
+        app
+    }
+
+    fn refresh_engine(&mut self) {
+        let exe = self.dir.join("seppia.exe");
+        self.engine_line = if exe.is_file() {
+            match engine::installed_version(&exe) {
+                Some(v) => format!("Движок: seppia {v}"),
+                None => "Движок: seppia (версия неизвестна)".to_string(),
+            }
+        } else {
+            "Движок: seppia не установлен".to_string()
+        };
+    }
+
+    fn push_log(&mut self, s: String) {
+        self.logs.push(s);
+        if self.logs.len() > 800 {
+            let excess = self.logs.len() - 800;
+            self.logs.drain(..excess);
+        }
+    }
+
+    fn refresh_files(&mut self) {
+        self.files.clear();
+        if let Some(cfg) = &self.cfg {
+            for it in models::collect(cfg) {
+                let name = it
+                    .local
+                    .file_name()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.files
+                    .push((name, it.spec.size, models::item_state(&it.local, &it.spec)));
+            }
+        }
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        let mut got_event = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            got_event = true;
+            match ev {
+                Event::Log(s) => self.push_log(s),
+                Event::Progress { label, cur, total, speed } => {
+                    self.progress = Some((label, cur, total, speed))
+                }
+                Event::Done(res) => {
+                    self.busy = false;
+                    self.progress = None;
+                    match res {
+                        Ok(msg) => self.push_log(msg),
+                        Err(e) => self.push_log(format!("ОШИБКА: {e}")),
+                    }
+                    self.refresh_files();
+                    self.refresh_engine();
+                }
+                Event::Releases(list) => self.releases = list,
+                Event::HfList { repo, res } => {
+                    if repo == self.hf_repo.trim() {
+                        match res {
+                            Ok(list) => {
+                                // показываем только .gguf (без учёта регистра)
+                                let list: Vec<(String, u64)> = list
+                                    .into_iter()
+                                    .filter(|(p, _)| {
+                                        p.to_lowercase().ends_with(".gguf")
+                                    })
+                                    .collect();
+                                for (p, s) in &list {
+                                    self.hf_sizes
+                                        .insert(format!("{repo}|{p}"), *s);
+                                }
+                                self.hf_list = list;
+                                self.hf_list_repo = repo;
+                            }
+                            Err(e) => self.push_log(format!("ОШИБКА списка файлов: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+        if got_event {
+            ctx.request_repaint();
+        }
+    }
+
+    fn install_engines(&mut self) {
+        let tx = self.tx.clone();
+        let dir = self.dir.clone();
+        let version = self.engine_version.clone();
+        self.busy = true;
+        self.progress = None;
+        thread::spawn(move || {
+            let mut log = |s: String| {
+                let _ = tx.send(Event::Log(s));
+            };
+            let res = (|| -> Result<String, String> {
+                let aria_path = aria::ensure(&dir, &mut log)?;
+                let seppia = engine::ensure(&dir, &aria_path, &mut log, true, version.as_deref())?;
+                Ok(format!("Движки готовы: {}", seppia.display()))
+            })();
+            let _ = tx.send(Event::Done(res));
+        });
+    }
+
+    fn download_models(&mut self) {
+        let Some(cfg) = self.cfg.clone() else {
+            self.push_log("config.ini не загружен".into());
+            return;
+        };
+        let tx = self.tx.clone();
+        let dir = self.dir.clone();
+        self.busy = true;
+        self.progress = None;
+        thread::spawn(move || {
+            let mut log = |s: String| {
+                let _ = tx.send(Event::Log(s));
+            };
+            let prog_tx = tx.clone();
+            let res = (|| -> Result<String, String> {
+                let miss = models::missing(&cfg);
+                if miss.is_empty() {
+                    return Ok("Все файлы модели на месте".into());
+                }
+                let total: u64 = miss.iter().map(|m| m.spec.size).sum();
+                log(format!(
+                    "Нужно скачать {} файл(ов), ~{}",
+                    miss.len(),
+                    models::human(total)
+                ));
+                models::check_space(&cfg, total, &mut log)?;
+                if cfg.probe {
+                    let probes = models::probe(&cfg, &mut log);
+                    if let Some((best, speed)) = probes.first() {
+                        if *speed > 0 {
+                            log(format!(
+                                "Зеркала по скорости: {} (лучшее: {best})",
+                                probes
+                                    .iter()
+                                    .map(|(m, _)| m.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" > ")
+                            ));
+                        }
+                    }
+                }
+                let aria_path = aria::ensure(&dir, &mut log)?;
+                let n = miss.len();
+                models::download_all(&aria_path, &cfg, &miss, &mut log, &mut |i, d, t, s| {
+                    let _ = prog_tx.send(Event::Progress {
+                        label: format!("файл {i}/{n}"),
+                        cur: d,
+                        total: t,
+                        speed: s,
+                    });
+                })?;
+                Ok("Загрузка завершена".into())
+            })();
+            let _ = tx.send(Event::Done(res));
+        });
+    }
+
+    fn load_hf_list(&mut self) {
+        let repo = self.hf_repo.trim().to_string();
+        if repo.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let repo_for_event = repo.clone();
+        thread::spawn(move || {
+            let res = hf::list_files(&repo);
+            let _ = tx.send(Event::HfList {
+                repo: repo_for_event,
+                res,
+            });
+        });
+    }
+
+    fn download_selected(&mut self) {
+        let Some(cfg) = self.cfg.clone() else {
+            self.push_log("config.ini не загружен".into());
+            return;
+        };
+        if self.hf_selected.is_empty() {
+            return;
+        }
+        let selected: Vec<String> = self.hf_selected.iter().cloned().collect();
+        let sizes = self.hf_sizes.clone();
+        let tx = self.tx.clone();
+        let dir = self.dir.clone();
+        self.busy = true;
+        self.progress = None;
+        thread::spawn(move || {
+            let mut log = |s: String| {
+                let _ = tx.send(Event::Log(s));
+            };
+            let prog_tx = tx.clone();
+            let res = (|| -> Result<String, String> {
+                let aria_path = aria::ensure(&dir, &mut log)?;
+                let mut keys: Vec<&String> = selected.iter().collect();
+                keys.sort();
+                let mut entries: Vec<(String, String)> = Vec::new();
+                for key in keys {
+                    let (repo, path) =
+                        key.split_once('|').ok_or_else(|| format!("ключ: {key}"))?;
+                    entries.push((repo.to_string(), path.to_string()));
+                }
+                // унифицируем имена шардов (база у шарда с наименьшим номером)
+                let mut names: Vec<String> = entries
+                    .iter()
+                    .map(|(_, p)| {
+                        std::path::Path::new(p)
+                            .file_name()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_else(|| p.clone())
+                    })
+                    .collect();
+                models::normalize_shard_names(&mut names);
+                let mut items = Vec::new();
+                for ((repo, path), name) in entries.into_iter().zip(names) {
+                    let size = sizes.get(&format!("{repo}|{path}")).copied().unwrap_or(0);
+                    items.push(models::Item {
+                        repo,
+                        spec: FileSpec {
+                            subpath: path,
+                            size,
+                            sha256: None,
+                        },
+                        local: cfg.models_dir.join(name),
+                    });
+                }
+                let n = items.len();
+                models::download_all(&aria_path, &cfg, &items, &mut log, &mut |i, d, t, s| {
+                    let _ = prog_tx.send(Event::Progress {
+                        label: format!("файл {i}/{n}"),
+                        cur: d,
+                        total: t,
+                        speed: s,
+                    });
+                })?;
+                Ok(format!("Скачано выбранных файлов: {n}"))
+            })();
+            let _ = tx.send(Event::Done(res));
+        });
+    }
+
+    fn start_serve(&mut self) {
+        let Some(cfg) = self.cfg.clone() else {
+            self.push_log("config.ini не загружен".into());
+            return;
+        };
+        let seppia = self.dir.join("seppia.exe");
+        if !seppia.is_file() {
+            self.push_log("seppia.exe не найден — сначала установите движки".into());
+            return;
+        }
+        if !models::missing(&cfg).is_empty() {
+            self.push_log(format!(
+                "Не хватает файлов модели: {} — сначала скачайте модели",
+                models::status_line(&cfg)
+            ));
+            return;
+        }
+        if !launch::resolve_serve_model(&cfg).is_file() {
+            self.push_log(format!(
+                "Основной файл модели не найден: {}",
+                launch::resolve_serve_model(&cfg).display()
+            ));
+            return;
+        }
+
+        let args = launch::build_args(&cfg);
+        self.push_log(format!("Запуск: {} {}", seppia.display(), args.join(" ")));
+        let mut serve_cmd = Command::new(&seppia);
+        serve_cmd
+            .args(&args)
+            .env(
+                "SEPPIA_QCACHE_DIR",
+                cfg.base_dir.join("cache").display().to_string(),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        serve_cmd.creation_flags(NO_WINDOW);
+        let spawned = serve_cmd.spawn();
+
+        match spawned {
+            Ok(mut child) => {
+                let tx = self.tx.clone();
+                if let Some(out) = child.stdout.take() {
+                    thread::spawn(move || {
+                        for line in BufReader::new(out).lines().map_while(|r| r.ok()) {
+                            let _ = tx.send(Event::Log(line));
+                        }
+                    });
+                }
+                let tx2 = self.tx.clone();
+                if let Some(err) = child.stderr.take() {
+                    thread::spawn(move || {
+                        for line in BufReader::new(err).lines().map_while(|r| r.ok()) {
+                            let _ = tx2.send(Event::Log(line));
+                        }
+                    });
+                }
+                self.child = Some(child);
+                self.push_log("seppia serve запущен".into());
+            }
+            Err(e) => self.push_log(format!("Не удалось запустить seppia: {e}")),
+        }
+    }
+
+    fn stop_serve(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+            self.push_log("seppia serve остановлен".into());
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Sepia Launcher");
+            ui.colored_label(egui::Color32::GRAY, &self.gpu_line);
+            ui.colored_label(egui::Color32::GRAY, &self.engine_line);
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                let free = !self.busy;
+                // выбор версии движка
+                let releases = self.releases.clone();
+                let selected = match &self.engine_version {
+                    None => "Версия: latest".to_string(),
+                    Some(v) => format!("Версия: {v}"),
+                };
+                egui::ComboBox::from_id_salt("engine_version")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.engine_version, None, "latest (последняя)");
+                        for r in &releases {
+                            ui.selectable_value(&mut self.engine_version, Some(r.clone()), r);
+                        }
+                    });
+
+                if ui
+                    .add_enabled(free, egui::Button::new("Установить движки"))
+                    .clicked()
+                {
+                    self.install_engines();
+                }
+                if ui
+                    .add_enabled(free && self.cfg.is_some(), egui::Button::new("Скачать модели"))
+                    .clicked()
+                {
+                    self.download_models();
+                }
+                if ui.add_enabled(free, egui::Button::new("Обновить")).clicked() {
+                    self.refresh_files();
+                    self.refresh_engine();
+                    self.push_log("Статус обновлён".into());
+                }
+                if self.child.is_some() {
+                    if ui.button("Остановить сервер").clicked() {
+                        self.stop_serve();
+                    }
+                } else if ui
+                    .add_enabled(free && self.cfg.is_some(), egui::Button::new("Запустить serve"))
+                    .clicked()
+                {
+                    self.start_serve();
+                }
+                if ui.button("config.ini").clicked() {
+                    let _ = Command::new("cmd")
+                        .args(["/C", "start", "", self.cfg_path.to_string_lossy().as_ref()])
+                        .spawn();
+                }
+            });
+
+            ui.separator();
+
+            // прогресс
+            if let Some((label, cur, total, speed)) = &self.progress {
+                let frac = if *total > 0 {
+                    *cur as f32 / *total as f32
+                } else {
+                    0.0
+                };
+                let mut text = format!(
+                    "{label}: {} / {}",
+                    models::human(*cur),
+                    models::human(*total)
+                );
+                if *speed > 0 {
+                    text.push_str(&format!(" — {}", rate(*speed)));
+                }
+                ui.add(egui::ProgressBar::new(frac).text(text));
+            } else if self.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("выполняется...");
+                });
+            } else {
+                ui.label("Готов");
+            }
+
+            ui.separator();
+
+            // таблица файлов
+            egui::Grid::new("files")
+                .num_columns(3)
+                .striped(true)
+                .spacing([24.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("файл");
+                    ui.strong("размер");
+                    ui.strong("статус");
+                    ui.end_row();
+                    for (name, size, st) in &self.files {
+                        ui.label(name);
+                        ui.label(models::human(*size));
+                        let (col, txt) = match st {
+                            models::ItemState::Ok => (egui::Color32::DARK_GREEN, "OK"),
+                            models::ItemState::Missing => (egui::Color32::DARK_RED, "нет"),
+                            models::ItemState::SizeMismatch => (egui::Color32::GOLD, "размер не совпал"),
+                        };
+                        ui.colored_label(col, txt);
+                        ui.end_row();
+                    }
+                });
+
+            ui.separator();
+
+            // выбор файлов с HF
+            ui.horizontal(|ui| {
+                ui.label("HF-репозиторий:");
+                ui.text_edit_singleline(&mut self.hf_repo);
+                if ui.button("Загрузить список").clicked() {
+                    self.load_hf_list();
+                }
+            });
+            ui.colored_label(
+                egui::Color32::GRAY,
+                "Любые кванты/шарды — здесь. Кнопка «Скачать модели» выше качает дефолтную модель из config.ini.",
+            );
+            if !self.hf_list.is_empty() {
+                let n_sel = self.hf_selected.len();
+                ui.label(format!(
+                    "{} — gguf-файлов: {}, отмечено: {n_sel}",
+                    self.hf_list_repo,
+                    self.hf_list.len()
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt("hf_files")
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        let repo = self.hf_list_repo.clone();
+                        let count = self.hf_list.len();
+                        for i in 0..count {
+                            let (path, size) = self.hf_list[i].clone();
+                            let key = format!("{repo}|{path}");
+                            let mut checked = self.hf_selected.contains(&key);
+                            if ui
+                                .checkbox(
+                                    &mut checked,
+                                    format!("{path}  ({})", models::human(size)),
+                                )
+                                .changed()
+                            {
+                                if checked {
+                                    self.hf_selected.insert(key);
+                                } else {
+                                    self.hf_selected.remove(&key);
+                                }
+                            }
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(format!("Скачать выбранное ({n_sel})")),
+                        )
+                        .clicked()
+                    {
+                        self.download_selected();
+                    }
+                    if ui.button("Снять отметки").clicked() {
+                        self.hf_selected.clear();
+                    }
+                });
+            }
+
+            ui.separator();
+
+            // лог
+            egui::ScrollArea::vertical()
+                .id_salt("log")
+                .max_height(240.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for l in &self.logs {
+                        ui.label(l);
+                    }
+                });
+        });
+    }
+}

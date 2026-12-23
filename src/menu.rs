@@ -2,7 +2,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{aria, config::Config, engine, gpu, launch, models};
+use crate::config::{self, Config};
+use crate::{aria, engine, gpu, launch, models};
 
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -11,18 +12,8 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-fn find_config(exe_dir: &Path) -> PathBuf {
-    for cand in [exe_dir.join("config.ini"), std::env::current_dir().unwrap_or_default().join("config.ini")] {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    // создаём дефолтный рядом с exe
-    let fresh = exe_dir.join("config.ini");
-    if std::fs::write(&fresh, crate::config::DEFAULT_INI).is_ok() {
-        return fresh;
-    }
-    fresh
+fn find_config(_exe_dir: &Path) -> PathBuf {
+    config::locate()
 }
 
 fn ask(prompt: &str, default_yes: bool) -> bool {
@@ -55,8 +46,9 @@ fn print_gpu() {
 }
 
 fn do_engines(exe_dir: &Path) -> Result<std::path::PathBuf, String> {
-    let aria_path = aria::ensure(exe_dir)?;
-    let seppia = engine::ensure(exe_dir, &aria_path)?;
+    let mut log = |s: String| println!("{s}");
+    let aria_path = aria::ensure(exe_dir, &mut log)?;
+    let seppia = engine::ensure(exe_dir, &aria_path, &mut log, false, None)?;
     Ok(seppia)
 }
 
@@ -72,10 +64,11 @@ fn do_download(cfg: &Config, aria_path: &Path) -> Result<(), String> {
         miss.len(),
         models::human(total)
     );
-    models::check_space(cfg, total)?;
+    let mut log = |s: String| println!("{s}");
+    models::check_space(cfg, total, &mut log)?;
 
     if cfg.probe {
-        let probes = models::probe(cfg);
+        let probes = models::probe(cfg, &mut log);
         if let Some((best, speed)) = probes.first() {
             if *speed > 0 && total > 0 {
                 let secs = total as f64 / *speed as f64;
@@ -97,7 +90,25 @@ fn do_download(cfg: &Config, aria_path: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    models::download_all(aria_path, cfg, &miss)?;
+    models::download_all(
+        aria_path,
+        cfg,
+        &miss,
+        &mut log,
+        &mut |i, done, total, speed| {
+            if total > 0 {
+                let rate = if speed > 0 {
+                    format!(", {:.1} MiB/s", speed as f64 / (1024.0 * 1024.0))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "[launcher] файл {i}: {:.1}%{rate}",
+                    done as f64 / total as f64 * 100.0
+                );
+            }
+        },
+    )?;
     println!("[launcher] загрузка завершена");
     Ok(())
 }
@@ -116,16 +127,10 @@ fn print_status(cfg: &Config, exe_dir: &Path) {
         if seppia_ok { "есть" } else { "НЕТ" }
     );
     for item in models::collect(cfg) {
-        let exists = item.local.is_file();
-        let size_ok = !exists
-            || item.spec.size == 0
-            || std::fs::metadata(&item.local)
-                .map(|m| m.len() == item.spec.size)
-                .unwrap_or(false);
-        let mark = match (exists, size_ok) {
-            (true, true) => "OK    ",
-            (true, false) => "РАЗМЕР ",
-            (false, _) => "НЕТ   ",
+        let mark = match models::item_state(&item.local, &item.spec) {
+            models::ItemState::Ok => "OK    ",
+            models::ItemState::SizeMismatch => "РАЗМЕР ",
+            models::ItemState::Missing => "НЕТ   ",
         };
         println!(
             "{mark} {} ({})",
@@ -147,7 +152,8 @@ fn do_launch(cfg: &Config, exe_dir: &Path) {
         if !ask("Скачать сейчас?", true) {
             return;
         }
-        let Ok(aria_path) = aria::ensure(exe_dir) else {
+        let mut log = |s: String| println!("{s}");
+        let Ok(aria_path) = aria::ensure(exe_dir, &mut log) else {
             println!("[launcher] ошибка aria2: см. выше");
             return;
         };
@@ -222,7 +228,8 @@ pub fn run() -> i32 {
                 }
             }
             "2" => {
-                let Ok(aria_path) = aria::ensure(&exe_dir) else {
+                let mut log = |s: String| println!("{s}");
+                let Ok(aria_path) = aria::ensure(&exe_dir, &mut log) else {
                     println!("[launcher] ошибка aria2 — выполните пункт 1");
                     continue;
                 };

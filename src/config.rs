@@ -9,6 +9,7 @@ pub struct FileSpec {
     pub sha256: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct RepoSpec {
     pub repo: String,
     /// локальная подпапка внутри models-dir (None = прямо в models-dir)
@@ -17,6 +18,7 @@ pub struct RepoSpec {
     pub files: Vec<FileSpec>,
 }
 
+#[derive(Clone)]
 pub struct ServeOpts {
     pub host: String,
     pub port: u16,
@@ -29,6 +31,7 @@ pub struct ServeOpts {
     pub extra: String,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub base_dir: PathBuf,
     pub models_dir: PathBuf,
@@ -76,6 +79,27 @@ fn parse_text(text: &str) -> Sections {
 
 fn s(sections: &Sections, sec: &str, key: &str) -> Option<String> {
     sections.get(sec)?.get(key).cloned()
+}
+
+/// Ищет config.ini рядом с exe, затем в cwd; при отсутствии создаёт дефолтный.
+pub fn locate() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_default();
+    for cand in [
+        exe_dir.join("config.ini"),
+        std::env::current_dir().unwrap_or_default().join("config.ini"),
+    ] {
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    let fresh = exe_dir.join("config.ini");
+    if fs::write(&fresh, DEFAULT_INI).is_ok() {
+        return fresh;
+    }
+    fresh
 }
 
 fn boolean(v: &str, def: bool) -> bool {
@@ -157,7 +181,12 @@ models-dir = models
 [model]
 name = Qwen4-35B-A3B UD-IQ4_XS
 repo = unsloth/Qwen4-35B-A3B-GGUF
-; файл = путь в репозитории|размер в байтах (0 = не проверять размер)
+; Эталонные размеры дефолтной модели (для валидации скачанного).
+; Кнопка «Скачать модели» в GUI / пункт меню в CLI качает ИМЕННО эту
+; дефолтную модель. Другие кванты/репозитории выбираются через HF-браузер
+; (поле «HF-репозиторий» + «Загрузить список») — там размеры берутся из
+; API HF и проверка по ini не применяется.
+; Формат: файл = путь в репозитории|размер в байтах (0 = не проверять)
 file1 = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|20516282464
 file2 = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf|11520258240
 file3 = mmproj-F16.gguf|899283200

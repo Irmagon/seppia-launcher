@@ -1,8 +1,14 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x08000000;
 
 const UA: &str = "seppia-launcher/0.1";
 
@@ -13,7 +19,7 @@ fn req(url: &str) -> Result<ureq::Request, String> {
 }
 
 /// Ищет aria2c.exe рядом с лаунчером и в PATH; при отсутствии — скачивает.
-pub fn ensure(exe_dir: &Path) -> Result<PathBuf, String> {
+pub fn ensure(exe_dir: &Path, log: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     for cand in [
         exe_dir.join("aria2c.exe"),
         exe_dir.join("aria2").join("aria2c.exe"),
@@ -35,7 +41,7 @@ pub fn ensure(exe_dir: &Path) -> Result<PathBuf, String> {
         }
     }
 
-    println!("[launcher] aria2c.exe не найден — скачиваю с GitHub releases...");
+    log("[launcher] aria2c.exe не найден — скачиваю с GitHub releases...".into());
     let api = req("https://api.github.com/repos/aria2/aria2/releases/latest")
         .map_err(|e| e.to_string())?
         .call()
@@ -63,7 +69,7 @@ pub fn ensure(exe_dir: &Path) -> Result<PathBuf, String> {
         .or_else(|| find(false))
         .ok_or("в последнем релизе aria2 нет Windows ZIP")?;
 
-    println!("[launcher] {url}");
+    log(format!("[launcher] {url}"));
     let resp = req(&url)
         .map_err(|e| e.to_string())?
         .call()
@@ -101,14 +107,20 @@ pub fn ensure(exe_dir: &Path) -> Result<PathBuf, String> {
     let (_, data) = best.ok_or("aria2c.exe не найден внутри архива")?;
     let dest = exe_dir.join("aria2c.exe");
     fs::write(&dest, &data).map_err(|e| format!("запись {}: {e}", dest.display()))?;
-    println!("[launcher] aria2c установлен: {}", dest.display());
+    log(format!("[launcher] aria2c установлен: {}", dest.display()));
     Ok(dest)
 }
 
 /// Простой запуск aria2c (одна ссылка / прямой файл).
-pub fn run(aria: &Path, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(aria)
-        .args(args)
+pub fn run(aria: &Path, args: &[&str], quiet: bool) -> Result<(), String> {
+    let mut cmd = Command::new(aria);
+    cmd.args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    if quiet {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("не удалось запустить {}: {e}", aria.display()))?;
     if status.success() {
@@ -118,10 +130,8 @@ pub fn run(aria: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Загрузка одного файла через input-file: несколько зеркал одной строкой (TAB),
-/// опции с отступом — формат, документированный в aria2.
-pub fn download_file(
-    aria: &Path,
+/// Файл input для aria2: список зеркал одной строкой (TAB) + опции с отступом.
+pub fn write_input(
     uris: &[String],
     local_dir: &Path,
     out_name: &str,
@@ -129,17 +139,20 @@ pub fn download_file(
     split: &str,
     max_tries: u32,
     sha256: Option<&str>,
-) -> Result<(), String> {
+) -> std::io::Result<PathBuf> {
     if uris.is_empty() {
-        return Err("нет ни одного зеркала".into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "нет ни одного зеркала",
+        ));
     }
-    fs::create_dir_all(local_dir)
-        .map_err(|e| format!("не могу создать {}: {e}", local_dir.display()))?;
+    fs::create_dir_all(local_dir)?;
 
     let input_path = std::env::temp_dir().join(format!(
         "seppia-launcher-{}.aria2txt",
         std::process::id()
     ));
+    let _ = (connections, split); // используются при spawn
     let mut input = String::new();
     input.push_str(&uris.join("\t"));
     input.push('\n');
@@ -157,28 +170,117 @@ pub fn download_file(
     if let Some(h) = sha256 {
         input.push_str(&format!("  checksum=sha-256={h}\n"));
     }
-    fs::write(&input_path, input.as_bytes())
-        .map_err(|e| format!("не могу записать {}: {e}", input_path.display()))?;
+    fs::write(&input_path, input.as_bytes())?;
+    Ok(input_path)
+}
 
+/// Прогресс aria2, распарсенный из её вывода: (готово_байт, всего_байт).
+#[derive(Clone, Copy)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+}
+
+/// Парсит строки вида "[#f60183 852MiB/857MiB(99%) CN:2 DL:88MiB]".
+fn parse_progress(line: &str) -> Option<Progress> {
+    let open = line.find('(')?;
+    let before = &line[..open];
+    // отрезаем префикс вида "[#f60183 " — остаётся "852MiB/857MiB"
+    let start = before.rfind(' ').map(|i| i + 1).unwrap_or(0);
+    let seg = &before[start..];
+    let slash = seg.rfind('/')?;
+    let cur = parse_size(seg[..slash].trim())?;
+    let total = parse_size(seg[slash + 1..].trim())?;
+    Some(Progress { done: cur, total })
+}
+
+fn parse_size(s: &str) -> Option<u64> {
+    let num_end = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let num: f64 = s[..num_end].parse().ok()?;
+    let unit = &s[num_end..];
+    let mult: f64 = match unit {
+        "" | "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "TiB" => 1024.0_f64.powi(4),
+        _ => return None,
+    };
+    Some((num * mult) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_line() {
+        let p = parse_progress("[#f60183 852MiB/857MiB(99%) CN:2 DL:88MiB]").unwrap();
+        assert_eq!(p.total, 857 * 1024 * 1024);
+        assert!(p.done > 800 * 1024 * 1024);
+        assert!(parse_progress("обычный текст").is_none());
+        assert_eq!(parse_size("1.5GiB").unwrap(), (1.5 * 1024.0_f64.powi(3)) as u64);
+    }
+}
+
+/// Запускает aria2c по input-файлу; перехватывает вывод для прогресса.
+/// Возвращает (процесс, приёмник прогресса).
+pub fn spawn(
+    aria: &Path,
+    input_path: &Path,
+    connections: u32,
+    split: &str,
+) -> std::io::Result<(std::process::Child, std::sync::mpsc::Receiver<Progress>)> {
     let conn = connections.to_string();
-    let result = Command::new(aria)
-        .arg("-x")
+    let mut cmd = Command::new(aria);
+    cmd.arg("-x")
         .arg(&conn)
         .arg("-s")
         .arg(&conn)
         .arg("-k")
         .arg(split)
         .arg("--console-log-level=warn")
-        .arg("--summary-interval=10")
+        .arg("--summary-interval=1")
         .arg("-i")
-        .arg(&input_path)
-        .status()
-        .map(|s| s.success());
-    let _ = fs::remove_file(&input_path);
+        .arg(input_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    let mut child = cmd.spawn()?;
 
-    match result {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("aria2c завершился с ошибкой".into()),
-        Err(e) => Err(format!("не удалось запустить aria2c: {e}")),
+    let (tx, rx) = std::sync::mpsc::channel();
+    fn reader<R: std::io::Read + Send + 'static>(
+        mut out: R,
+        tx: std::sync::mpsc::Sender<Progress>,
+    ) {
+        let mut buf = String::new();
+        let mut tmp = [0u8; 8192];
+        loop {
+            match out.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                    while let Some(pos) = buf.find('\n') {
+                        let line: String = buf.drain(..=pos).collect();
+                        if let Some(p) = parse_progress(&line) {
+                            let _ = tx.send(p);
+                        }
+                    }
+                }
+            }
+        }
     }
+    if let Some(out) = child.stdout.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || reader(out, tx));
+    }
+    if let Some(err) = child.stderr.take() {
+        let tx = tx.clone();
+        std::thread::spawn(move || reader(err, tx));
+    }
+    drop(tx);
+    Ok((child, rx))
 }

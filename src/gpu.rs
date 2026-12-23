@@ -1,5 +1,3 @@
-use std::process::Command;
-
 pub struct GpuInfo {
     pub driver: Option<String>,
     pub name: Option<String>,
@@ -14,13 +12,17 @@ pub fn query() -> GpuInfo {
         mem_total_mib: None,
         mem_free_mib: None,
     };
-    let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=driver_version,name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=driver_version,name,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let Ok(out) = cmd.output() else {
         return info;
     };
     if !out.status.success() {

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -35,17 +37,30 @@ pub fn collect(cfg: &Config) -> Vec<Item> {
     items
 }
 
-fn file_ok(local: &Path, spec: &FileSpec) -> bool {
-    let Ok(meta) = fs::metadata(local) else {
-        return false;
-    };
-    spec.size == 0 || meta.len() == spec.size
+#[derive(PartialEq, Clone, Copy)]
+pub enum ItemState {
+    Ok,
+    Missing,
+    SizeMismatch,
+}
+
+pub fn item_state(local: &Path, spec: &FileSpec) -> ItemState {
+    match fs::metadata(local) {
+        Err(_) => ItemState::Missing,
+        Ok(m) => {
+            if spec.size == 0 || m.len() == spec.size {
+                ItemState::Ok
+            } else {
+                ItemState::SizeMismatch
+            }
+        }
+    }
 }
 
 pub fn missing(cfg: &Config) -> Vec<Item> {
     collect(cfg)
         .into_iter()
-        .filter(|it| !file_ok(&it.local, &it.spec))
+        .filter(|it| item_state(&it.local, &it.spec) != ItemState::Ok)
         .collect()
 }
 
@@ -105,11 +120,15 @@ mod win {
     }
 }
 
-pub fn check_space(cfg: &Config, need: u64) -> Result<(), String> {
+pub fn check_space(
+    cfg: &Config,
+    need: u64,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         let Some(free) = win::free_bytes(&cfg.models_dir) else {
-            println!("[launcher] проверка места пропущена (не удалось получить диск)");
+            log("[launcher] проверка места пропущена (не удалось определить диск)".into());
             return Ok(());
         };
         let need_plus = need + cfg.reserve_mb.saturating_mul(1024 * 1024);
@@ -121,23 +140,22 @@ pub fn check_space(cfg: &Config, need: u64) -> Result<(), String> {
                 cfg.reserve_mb
             ));
         }
-        println!(
+        log(format!(
             "[launcher] места достаточно: свободно {}, нужно {}",
             human(free),
             human(need_plus)
-        );
+        ));
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = cfg;
-        let _ = need;
+        let _ = (cfg, need);
         Ok(())
     }
 }
 
 /// Проба скорости зеркал: Range-запрос первого файла модели.
-pub fn probe(cfg: &Config) -> Vec<(String, u64)> {
+pub fn probe(cfg: &Config, log: &mut dyn FnMut(String)) -> Vec<(String, u64)> {
     let first = match cfg.model.files.first() {
         Some(f) => f,
         None => return Vec::new(),
@@ -151,7 +169,7 @@ pub fn probe(cfg: &Config) -> Vec<(String, u64)> {
             .unwrap_or("?")
             .to_string();
         let speed = probe_one(&url, cfg.probe_bytes);
-        println!("[launcher] проба {mirror}: {speed} Б/с");
+        log(format!("[launcher] проба {mirror}: {speed} Б/с"));
         out.push((mirror, speed));
     }
     out.sort_by(|a, b| b.1.cmp(&a.1));
@@ -203,10 +221,13 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Скачивание всех файлов. `prog` вызывается как (номер_файла, готово, всего, скорость_Б/с).
 pub fn download_all(
     aria_path: &Path,
     cfg: &Config,
     items: &[Item],
+    log: &mut dyn FnMut(String),
+    prog: &mut dyn FnMut(usize, u64, u64, u64),
 ) -> Result<(), String> {
     for (idx, item) in items.iter().enumerate() {
         let name = item
@@ -215,50 +236,203 @@ pub fn download_all(
             .map(|x| x.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("file{}", idx + 1));
         let uris = mirror_urls(cfg, &item.repo, &item.spec.subpath);
-        println!(
+        log(format!(
             "[{}/{}] скачиваю {} ({})",
             idx + 1,
             items.len(),
             name,
             human(item.spec.size)
-        );
-        aria::download_file(
-            aria_path,
+        ));
+
+        let dir = item
+            .local
+            .parent()
+            .unwrap_or(cfg.models_dir.as_path())
+            .to_path_buf();
+        let input = aria::write_input(
             &uris,
-            &item.local.parent().unwrap_or(cfg.models_dir.as_path()),
+            &dir,
             &name,
             cfg.connections,
             &cfg.split,
             cfg.max_tries,
             item.spec.sha256.as_deref(),
-        )?;
+        )
+        .map_err(|e| format!("input-file: {e}"))?;
+        let mut attempts = 0u32;
+        let status = loop {
+            attempts += 1;
+            let (mut child, prog_rx) = aria::spawn(aria_path, &input, cfg.connections, &cfg.split)
+                .map_err(|e| format!("запуск aria2c: {e}"))?;
+            // input-файл удаляем ПОСЛЕ завершения aria2c: раннее удаление — гонка,
+            // aria2 может не успеть его прочитать и упасть с кодом 1
+
+            // прогресс берём из вывода aria2 (размер файла на диске при
+            // многопоточной записи сразу «раздут» и врёт)
+            let mut last_done: u64 = 0;
+            let mut last_time = Instant::now();
+            let mut speed: u64 = 0;
+            let mut aria_total: u64 = 0;
+            let st = loop {
+                while let Ok(p) = prog_rx.try_recv() {
+                    if p.total > 0 {
+                        aria_total = p.total;
+                    }
+                    let now = Instant::now();
+                    let dt = now.duration_since(last_time).as_secs_f64();
+                    if dt >= 0.4 {
+                        if dt > 0.0 {
+                            speed = (p.done.saturating_sub(last_done) as f64 / dt) as u64;
+                        }
+                        last_done = p.done;
+                        last_time = now;
+                    }
+                    let total = if aria_total > 0 { aria_total } else { item.spec.size };
+                    prog(idx + 1, p.done.min(total.max(1)), total.max(1), speed);
+                }
+                match child.try_wait() {
+                    Ok(Some(s)) => break s,
+                    Ok(None) => thread::sleep(Duration::from_millis(200)),
+                    Err(e) => return Err(format!("aria2c: {e}")),
+                }
+            };
+            if st.success() || attempts >= 3 {
+                break st;
+            }
+            log(format!(
+                "[launcher] попытка {attempts} не удалась ({name}), пробую ещё раз — докачка с места обрыва"
+            ));
+            thread::sleep(Duration::from_secs(2));
+        };
+        if !status.success() {
+            let _ = fs::remove_file(&input);
+            return Err(format!("aria2c завершился с кодом {status} ({name})"));
+        }
+        let _ = fs::remove_file(&input);
+        prog(idx + 1, item.spec.size, item.spec.size, 0);
 
         // контроль размера
         let meta = fs::metadata(&item.local)
             .map_err(|e| format!("{} не появился: {e}", item.local.display()))?;
         if item.spec.size != 0 && meta.len() != item.spec.size {
             return Err(format!(
-                "{}: размер {} != ожидалось {}",
-                name,
+                "{name}: размер {} != ожидалось {}",
                 meta.len(),
                 item.spec.size
             ));
         }
-        // контроль sha256 (если задан и aria2 не проверял)
+        // контроль sha256
         if let Some(want) = &item.spec.sha256 {
-            let got = sha256_file(&item.local)
-                .map_err(|e| format!("sha256 {}: {e}", name))?;
+            let got = sha256_file(&item.local).map_err(|e| format!("sha256 {name}: {e}"))?;
             if !got.eq_ignore_ascii_case(want) {
                 return Err(format!("{name}: sha256 не совпал"));
             }
         }
-        println!("[launcher] готово: {name}");
+        log(format!("[launcher] готово: {name}"));
     }
     Ok(())
 }
 
 pub fn status_line(cfg: &Config) -> String {
     let items = collect(cfg);
-    let ok = items.iter().filter(|i| file_ok(&i.local, &i.spec)).count();
+    let ok = items
+        .iter()
+        .filter(|i| item_state(&i.local, &i.spec) == ItemState::Ok)
+        .count();
     format!("{ok}/{} файлов на месте", items.len())
+}
+
+/// Разбор имени шарда "Base-00001-of-00002.gguf" → (base, idx, total, ext).
+pub fn parse_shard_name(name: &str) -> Option<(String, String, String, String)> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (name.to_string(), String::new()),
+    };
+    let pos = stem.rfind("-of-")?;
+    let total = &stem[pos + 4..];
+    let before = &stem[..pos];
+    let idx_pos = before.rfind('-')?;
+    let idx = &before[idx_pos + 1..];
+    let base = &before[..idx_pos];
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if base.is_empty() || !digits(idx) || !digits(total) {
+        return None;
+    }
+    Some((
+        base.to_string(),
+        idx.to_string(),
+        total.to_string(),
+        ext,
+    ))
+}
+
+/// Унифицирует имена шардов в списке: у группы с одинаковыми total/ext
+/// база берётся у шарда с наименьшим индексом; остальные переименовываются
+/// под неё, сохраняя свой номер.
+pub fn normalize_shard_names(names: &mut [String]) {
+    let parsed: Vec<Option<(String, String, String, String)>> = names
+        .iter()
+        .map(|n| parse_shard_name(n))
+        .collect();
+    let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (i, p) in parsed.iter().enumerate() {
+        if let Some((_, _, total, ext)) = p {
+            groups
+                .entry((total.clone(), ext.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    for members in groups.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let mut sorted = members.clone();
+        sorted.sort_by(|&a, &b| {
+            let pa = parsed[a].as_ref().unwrap();
+            let pb = parsed[b].as_ref().unwrap();
+            (&pa.1, &pa.0).cmp(&(&pb.1, &pb.0))
+        });
+        let (base, _, total, ext) = parsed[sorted[0]].clone().unwrap();
+        for &i in members {
+            let (_, idx, _, _) = parsed[i].as_ref().unwrap();
+            names[i] = format!("{base}-{idx}-of-{total}{ext}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ok() {
+        let r = parse_shard_name("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf").unwrap();
+        assert_eq!(r.0, "Qwen4-35B-A3B-UD-IQ4_XS");
+        assert_eq!(r.1, "00001");
+        assert_eq!(r.2, "00002");
+        assert_eq!(r.3, ".gguf");
+        assert!(parse_shard_name("mmproj-F16.gguf").is_none());
+        assert!(parse_shard_name("model-00001-of-00002.safetensors").is_some());
+    }
+
+    #[test]
+    fn normalize_mixes() {
+        let mut names = vec![
+            "OtherRepo-Q4_K_M-00002-of-00002.gguf".to_string(),
+            "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf".to_string(),
+            "mmproj-F16.gguf".to_string(),
+        ];
+        normalize_shard_names(&mut names);
+        assert_eq!(names[0], "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf");
+        assert_eq!(names[1], "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+        assert_eq!(names[2], "mmproj-F16.gguf");
+    }
+
+    #[test]
+    fn normalize_single_untouched() {
+        let mut names = vec!["Lone-00003-of-00008.gguf".to_string()];
+        normalize_shard_names(&mut names);
+        assert_eq!(names[0], "Lone-00003-of-00008.gguf");
+    }
 }

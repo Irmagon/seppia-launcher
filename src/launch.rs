@@ -1,11 +1,37 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::Config;
 
+/// Какой файл модели отдавать в serve: первый шард split-GGUF в models-dir,
+/// иначе — первый файл из config.
+pub fn resolve_serve_model(cfg: &Config) -> PathBuf {
+    if let Ok(entries) = std::fs::read_dir(&cfg.models_dir) {
+        let mut first: Option<PathBuf> = None;
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.contains("-00001-of-") && name.ends_with(".gguf") {
+                let p = e.path();
+                let better = first
+                    .as_ref()
+                    .map(|f| p.file_name().unwrap() < f.file_name().unwrap())
+                    .unwrap_or(true);
+                if better {
+                    first = Some(p);
+                }
+            }
+        }
+        if let Some(p) = first {
+            return p;
+        }
+    }
+    cfg.serve_model()
+}
+
 /// Сборка аргументов `seppia serve ...`
 pub fn build_args(cfg: &Config) -> Vec<String> {
-    let mut args: Vec<String> = vec!["serve".into(), cfg.serve_model().display().to_string()];
+    let mut args: Vec<String> =
+        vec!["serve".into(), resolve_serve_model(cfg).display().to_string()];
 
     args.push("--quant".into());
     args.push(format!("kv={}", cfg.serve.kv_quant));
