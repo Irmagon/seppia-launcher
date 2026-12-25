@@ -132,6 +132,8 @@ struct App {
     model_seen: HashSet<String>,
     /// выбранный тип каталога в комбобоксе: 0 модель, 1 драфтер, 2 mmproj
     dir_kind_sel: usize,
+    /// тип скачиваемого из HF содержимого: 0 модель, 1 драфтер, 2 mmproj
+    hf_kind_sel: usize,
     /// окно подтверждения загрузки
     confirm: Option<Confirm>,
     // окно настроек serve
@@ -174,6 +176,7 @@ impl App {
             model_sel: HashSet::new(),
             model_seen: HashSet::new(),
             dir_kind_sel: 0,
+            hf_kind_sel: 0,
             confirm: None,
             settings_open: false,
             settings_vals: Vec::new(),
@@ -278,10 +281,15 @@ impl App {
             }
             v.sort();
             for (name, size, k) in v {
-                let st = match specs.get(&name) {
-                    Some(exp) if *exp == size => models::ItemState::Ok,
-                    Some(_) => models::ItemState::SizeMismatch,
-                    None => models::ItemState::Foreign,
+                // размеры сверяем только у моделей; драфтер и mmproj не проверяем
+                let st = if k == Kind::Model {
+                    match specs.get(&name) {
+                        Some(exp) if *exp == size => models::ItemState::Ok,
+                        Some(_) => models::ItemState::SizeMismatch,
+                        None => models::ItemState::Foreign,
+                    }
+                } else {
+                    models::ItemState::Foreign
                 };
                 self.files.push((name, size, st, k));
             }
@@ -340,11 +348,14 @@ impl App {
                     if repo == self.hf_repo.trim() {
                         match res {
                             Ok(list) => {
-                                // показываем только .gguf (без учёта регистра)
+                                // показываем gguf/safetensors/json (без учёта регистра)
                                 let list: Vec<(String, u64)> = list
                                     .into_iter()
                                     .filter(|(p, _)| {
-                                        p.to_lowercase().ends_with(".gguf")
+                                        let l = p.to_lowercase();
+                                        l.ends_with(".gguf")
+                                            || l.ends_with(".safetensors")
+                                            || l.ends_with(".json")
                                     })
                                     .collect();
                                 for (p, s) in &list {
@@ -413,7 +424,15 @@ impl App {
         }
         let selected: Vec<String> = self.hf_selected.iter().cloned().collect();
         let sizes = self.hf_sizes.clone();
-        let items = match hf_items(&cfg, selected, sizes) {
+        // каталог загрузки: models/<имя репозитория>
+        let repo_short = selected
+            .iter()
+            .next()
+            .and_then(|k| k.split_once('|').map(|(r, _)| r.to_string()))
+            .map(|r| r.rsplit('/').next().unwrap_or(&r).to_string())
+            .unwrap_or_default();
+        let target = cfg.models_dir.join(repo_short);
+        let items = match hf_items(&target, selected, sizes) {
             Ok(v) => v,
             Err(e) => {
                 self.push_log(format!("ОШИБКА: {e}"));
@@ -621,7 +640,7 @@ impl App {
             .files
             .iter()
             .filter(|(n, _, st, _)| {
-                self.model_sel.contains(n) && !matches!(st, models::ItemState::Ok)
+                self.model_sel.contains(n) && matches!(st, models::ItemState::SizeMismatch)
             })
             .map(|(n, _, _, _)| n.as_str())
             .collect();
@@ -707,7 +726,7 @@ enum Kind {
 }
 /// Подготовка списка файлов для загрузки из выбора HF (с унификацией имён шардов).
 fn hf_items(
-    cfg: &config::Config,
+    target: &std::path::Path,
     selected: Vec<String>,
     sizes: HashMap<String, u64>,
 ) -> Result<Vec<models::Item>, String> {
@@ -738,7 +757,7 @@ fn hf_items(
                 size,
                 sha256: None,
             },
-            local: cfg.models_dir.join(name),
+            local: target.join(name),
         });
     }
     Ok(items)
@@ -959,6 +978,17 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label("HF-репозиторий:");
                 ui.text_edit_singleline(&mut self.hf_repo);
+                egui::ComboBox::from_id_salt("hf_kind")
+                    .selected_text(match self.hf_kind_sel {
+                        1 => "драфтер",
+                        2 => "mmproj",
+                        _ => "модель",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.hf_kind_sel, 0, "модель");
+                        ui.selectable_value(&mut self.hf_kind_sel, 1, "драфтер");
+                        ui.selectable_value(&mut self.hf_kind_sel, 2, "mmproj");
+                    });
                 if ui.button("Загрузить список").clicked() {
                     self.load_hf_list();
                 }
@@ -970,7 +1000,7 @@ impl eframe::App for App {
             if !self.hf_list.is_empty() {
                 let n_sel = self.hf_selected.len();
                 ui.label(format!(
-                    "{} — gguf-файлов: {}, отмечено: {n_sel}",
+                    "{} — файлов: {}, отмечено: {n_sel}",
                     self.hf_list_repo,
                     self.hf_list.len()
                 ));
@@ -1089,6 +1119,23 @@ impl eframe::App for App {
                 });
             if go {
                 self.confirm = None;
+                // каталог загрузки → соответствующий ключ config.ini
+                if let Some(p) = dlg
+                    .items
+                    .first()
+                    .map(|i| i.local.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| i.local.clone()))
+                {
+                    let key = match self.hf_kind_sel {
+                        1 => "drafter-dir",
+                        2 => "mmproj-dir",
+                        _ => "models-dir",
+                    };
+                    if settings::set_key(&self.cfg_path, "general", key, &p.display().to_string()).is_ok() {
+                        if let Ok(c) = config::Config::load(&self.cfg_path) {
+                            self.cfg = Some(c);
+                        }
+                    }
+                }
                 self.start_download(dlg.items);
             }
             if cancel {

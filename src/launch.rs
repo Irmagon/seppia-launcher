@@ -86,24 +86,56 @@ pub fn build_args(cfg: &Config, sel: Option<&HashSet<String>>) -> Vec<String> {
     args.push("--ctx".into());
     args.push(cfg.serve.ctx.clone());
 
-    if cfg.serve.drafter {
-        let ddir = cfg.drafter_dir();
+    // drafter: чекбоксы файлов приоритетнее настройки; чекбоксов нет (CLI) —
+    // смотрим настройку. Выключены явно (--drafter none), т.к. дефолт seppia — auto
+    let ddir = cfg.drafter_dir();
+    let drafter_on = match sel {
+        Some(s) => std::fs::read_dir(&ddir)
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| s.contains(&e.file_name().to_string_lossy().to_string()))
+            })
+            .unwrap_or(false),
+        None => cfg.serve.drafter,
+    };
+    if drafter_on {
+        args.push("--drafter".into());
+        args.push("auto".into());
         if ddir.join("model.safetensors").is_file() {
-            args.push("--drafter".into());
-            args.push("auto".into());
             args.push("--drafter-path".into());
             args.push(ddir.display().to_string());
         }
+    } else {
+        args.push("--drafter".into());
+        args.push("none".into());
     }
 
-    if cfg.serve.vision {
-        if let Some(mm) = cfg.mmproj() {
-            if mm.is_file() {
-                args.push("--vision".into());
-                args.push("--mmproj".into());
-                args.push(mm.display().to_string());
-            }
+    // vision: чекбоксы файлов приоритетнее настройки; чекбоксов нет (CLI) —
+    // смотрим настройку. Выключено явно (--no-vision)
+    let mm = cfg.mmproj();
+    let vision_on = match sel {
+        Some(s) => mm
+            .as_ref()
+            .map(|m| {
+                s.contains(
+                    &m.file_name()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or(false),
+        None => cfg.serve.vision,
+    };
+    if vision_on {
+        if let Some(m) = mm.filter(|m| m.is_file()) {
+            args.push("--vision".into());
+            args.push("--vision-path".into());
+            args.push(m.display().to_string());
+        } else {
+            args.push("--no-vision".into());
         }
+    } else {
+        args.push("--no-vision".into());
     }
 
     if cfg.serve.embed_host {
