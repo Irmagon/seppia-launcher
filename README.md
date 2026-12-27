@@ -1,4 +1,4 @@
-# Sepia Launcher
+# Seppia Launcher
 
 An interactive launcher for the [**seppia**](https://github.com/sfumato-ai/seppia) inference engine on Windows:
 engine installation, model downloads from HuggingFace (with mirrors), launching the
