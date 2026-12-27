@@ -9,12 +9,12 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x08000000;
 
-use crate::{aria, gpu};
+use crate::{dl, gpu};
 
-/// Дефолтная версия seppia для установки (тег релиза GitHub).
+/// Default seppia version to install (GitHub release tag).
 pub const DEFAULT_VERSION: &str = "v0.7.0";
 
-/// Версия установленного seppia.exe (вывод `--version`), если он есть.
+/// Version of the installed seppia.exe (from `--version`), if present.
 pub fn installed_version(exe: &Path) -> Option<String> {
     if !exe.is_file() {
         return None;
@@ -38,14 +38,79 @@ pub fn installed_version(exe: &Path) -> Option<String> {
     None
 }
 
-/// Находит или устанавливает seppia.exe рядом с лаунчером.
-/// `version` — тег релиза (например "v0.8.3") или None = latest.
+/// Whether the needed seppia.exe version is already installed.
+pub fn installed(exe: &Path, version: Option<&str>) -> bool {
+    if !exe.is_file() {
+        return false;
+    }
+    match version {
+        None => true,
+        Some(v) => installed_version(exe).as_deref() == Some(v.trim_start_matches('v')),
+    }
+}
+
+/// Install plan: release tag, archive name, size.
+pub struct Plan {
+    pub tag: String,
+    pub zip: String,
+    pub size: u64,
+}
+
+/// Resolves the release (specific tag or latest) and the seppia-*.zip archive.
+pub fn plan(version: Option<&str>) -> Result<Plan, String> {
+    let resp = ureq::get("https://api.github.com/repos/sfumato-ai/seppia/releases?per_page=30")
+        .set("User-Agent", "seppia-launcher/0.1")
+        .timeout(std::time::Duration::from_secs(20))
+        .call()
+        .map_err(|e| format!("GitHub API: {e}"))?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let releases = json.as_array().ok_or("invalid GitHub response")?;
+    let want = version.map(|v| v.trim_start_matches('v').to_lowercase());
+    let rel = releases
+        .iter()
+        .find(|r| {
+            want.as_ref().map_or(true, |w| {
+                r["tag_name"]
+                    .as_str()
+                    .map(|t| t.trim_start_matches('v').to_lowercase())
+                    .as_deref()
+                    == Some(w.as_str())
+            })
+        })
+        .or_else(|| releases.first())
+        .ok_or("no releases found")?;
+    let tag = rel["tag_name"].as_str().ok_or("no tag_name")?.to_string();
+    // the same archive that ensure downloads: seppia-windows-x86_64-<cu>.zip
+    let cu = gpu::cuda_variant(&gpu::query());
+    let want_name = format!("seppia-windows-x86_64-{cu}.zip");
+    let assets = rel["assets"].as_array().ok_or("no assets")?;
+    let asset = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some(want_name.as_str()))
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a["name"]
+                    .as_str()
+                    .map(|n| n.starts_with("seppia-windows") && n.ends_with(".zip"))
+                    .unwrap_or(false)
+            })
+        })
+        .ok_or("seppia-windows-*.zip archive not found in the release")?;
+    Ok(Plan {
+        tag,
+        zip: asset["name"].as_str().ok_or("archive name")?.to_string(),
+        size: asset["size"].as_u64().unwrap_or(0),
+    })
+}
+
+/// Finds or installs seppia.exe next to the launcher.
+/// `version` is a release tag (e.g. "v0.8.3") or None = latest.
 pub fn ensure(
     exe_dir: &Path,
-    aria_path: &Path,
     log: &mut dyn FnMut(String),
-    quiet: bool,
     version: Option<&str>,
+    prog: &mut dyn FnMut(u64, u64),
 ) -> Result<std::path::PathBuf, String> {
     let target = exe_dir.join("seppia.exe");
     if target.is_file() {
@@ -58,8 +123,8 @@ pub fn ensure(
                     return Ok(target);
                 }
                 log(format!(
-                    "[seppia] установлена: {}, запрошена: {v} — переустанавливаю",
-                    have.as_deref().unwrap_or("неизвестно")
+                    "[seppia] installed: {}, requested: {v} — reinstalling",
+                    have.as_deref().unwrap_or("unknown")
                 ));
             }
         }
@@ -67,8 +132,8 @@ pub fn ensure(
 
     let gpu_info = gpu::query();
     let cu = gpu::cuda_variant(&gpu_info);
-    let driver = gpu_info.driver.as_deref().unwrap_or("нет nvidia-smi");
-    log(format!("[seppia] драйвер: {driver} → сборка {cu}"));
+    let driver = gpu_info.driver.as_deref().unwrap_or("no nvidia-smi");
+    log(format!("[seppia] driver: {driver} → build {cu}"));
 
     let zip_name = format!("seppia-windows-x86_64-{cu}.zip");
     let base = match version {
@@ -84,31 +149,38 @@ pub fn ensure(
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
-    log(format!("[seppia] скачиваю {zip_name} ..."));
-    aria::run(
-        aria_path,
-        &[
-            "-x", "8",
-            "-s", "8",
-            "--file-allocation=none",
-            "--auto-file-renaming=false",
-            "--allow-overwrite=true",
-            "-d", tmp.to_str().unwrap(),
-            "-o", &zip_name,
-            "--console-log-level=warn",
-            "--summary-interval=10",
-            &url,
-        ],
-        quiet,
-    )?;
-
+    log(format!("[seppia] downloading {zip_name}"));
+    log(format!("[seppia] source: {url}"));
     let zip_path = tmp.join(&zip_name);
+    let mut last_log = std::time::Instant::now();
+    let mut last_done = 0u64;
+    dl::fetch(&[url], &zip_path, 0, 4, &mut |done, total| {
+        prog(done, total);
+        // verbose log: every 2 seconds — size, percent, speed
+        if last_log.elapsed().as_secs_f64() >= 2.0 {
+            let dt = last_log.elapsed().as_secs_f64();
+            let speed = done.saturating_sub(last_done) as f64 / dt;
+            log(format!(
+                "[seppia] {:.1} / {:.1} MiB ({:.0}%), {:.1} MiB/s",
+                done as f64 / 1048576.0,
+                total as f64 / 1048576.0,
+                done as f64 / total.max(1) as f64 * 100.0,
+                speed / 1048576.0
+            ));
+            last_log = std::time::Instant::now();
+            last_done = done;
+        }
+    })?;
+    log(format!(
+        "[seppia] archive downloaded: {:.1} MiB",
+        fs::metadata(&zip_path).map(|m| m.len() as f64 / 1048576.0).unwrap_or(0.0)
+    ));
     if !zip_path.is_file() {
         let _ = fs::remove_dir_all(&tmp);
-        return Err("архив seppia не скачался".into());
+        return Err("seppia archive did not download".into());
     }
 
-    log("[seppia] распаковываю ...".into());
+    log("[seppia] extracting ...".into());
     let file = fs::File::open(&zip_path).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..archive.len() {
@@ -125,13 +197,14 @@ pub fn ensure(
         let dst = exe_dir.join(fname);
         let mut out = fs::File::create(&dst).map_err(|e| e.to_string())?;
         io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-        log(format!("[seppia]   установлен: {}", fname.to_string_lossy()));
+        log(format!("[seppia]   installed: {}", fname.to_string_lossy()));
     }
     let _ = fs::remove_dir_all(&tmp);
 
     if target.is_file() {
         Ok(target)
     } else {
-        Err("seppia.exe не появился после распаковки".into())
+        Err("seppia.exe did not appear after extraction".into())
     }
 }
+

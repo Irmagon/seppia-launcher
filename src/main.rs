@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod aria;
 mod config;
+mod dl;
 mod engine;
 mod gpu;
 mod gui;
@@ -18,7 +18,7 @@ unsafe extern "system" {
 }
 
 fn main() {
-    // отладка/проверка: seppia-launcher --hf-list <repo>
+    // debug/verify: seppia-launcher --hf-list <repo>
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() == 3 && argv[1] == "--hf-list" {
         match hf::list_files(&argv[2]) {
@@ -26,7 +26,7 @@ fn main() {
                 for (p, s) in &list {
                     println!("{s}\t{p}");
                 }
-                println!("-- {} файлов", list.len());
+                println!("-- {} files", list.len());
             }
             Err(e) => {
                 eprintln!("{e}");

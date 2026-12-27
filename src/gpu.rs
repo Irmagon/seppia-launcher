@@ -42,7 +42,7 @@ pub fn query() -> GpuInfo {
     info
 }
 
-/// cu134 при драйвере >= 580, иначе cu128
+/// cu134 when driver >= 580, otherwise cu128
 pub fn cuda_variant(gpu: &GpuInfo) -> &'static str {
     if let Some(drv) = &gpu.driver {
         if let Some(major) = drv.split('.').next().and_then(|x| x.parse::<u32>().ok()) {

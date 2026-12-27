@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::{self, Config};
-use crate::{aria, engine, gpu, launch, models};
+use crate::{engine, gpu, launch, models};
 
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -27,7 +27,7 @@ fn ask(prompt: &str, default_yes: bool) -> bool {
     if t.is_empty() {
         return default_yes;
     }
-    !(t.starts_with('n') || t.starts_with("нет"))
+    !(t.starts_with('n'))
 }
 
 fn print_gpu() {
@@ -37,36 +37,41 @@ fn print_gpu() {
             let mem = g.mem_total_mib.unwrap_or(0);
             let free = g.mem_free_mib.unwrap_or(0);
             println!(
-                "GPU: {name}, драйвер {drv}, VRAM {} MiB (свободно {} MiB)",
+                "GPU: {name}, driver {drv}, VRAM {} MiB (free {} MiB)",
                 mem, free
             );
         }
-        _ => println!("GPU: nvidia-smi не ответил"),
+        _ => println!("GPU: nvidia-smi did not respond"),
     }
 }
 
 fn do_engines(exe_dir: &Path) -> Result<std::path::PathBuf, String> {
     let mut log = |s: String| println!("{s}");
-    let aria_path = aria::ensure(exe_dir, &mut log)?;
     let seppia = engine::ensure(
         exe_dir,
-        &aria_path,
         &mut log,
-        false,
         Some(engine::DEFAULT_VERSION),
+        &mut |done, total| {
+            if total > 0 {
+                print!("\r[seppia] {:.1}%   ", done as f64 / total as f64 * 100.0);
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+            }
+        },
     )?;
+    println!();
     Ok(seppia)
 }
 
-fn do_download(cfg: &Config, aria_path: &Path) -> Result<(), String> {
+fn do_download(cfg: &Config) -> Result<(), String> {
     let miss = models::missing(cfg);
     if miss.is_empty() {
-        println!("[launcher] все файлы модели на месте");
+        println!("[launcher] all model files are in place");
         return Ok(());
     }
     let total: u64 = miss.iter().map(|m| m.spec.size).sum();
     println!(
-        "[launcher] нужно скачать {} файл(ов), ~{}",
+        "[launcher] need to download {} file(s), ~{}",
         miss.len(),
         models::human(total)
     );
@@ -79,7 +84,7 @@ fn do_download(cfg: &Config, aria_path: &Path) -> Result<(), String> {
             if *speed > 0 && total > 0 {
                 let secs = total as f64 / *speed as f64;
                 println!(
-                    "[launcher] порядок: {} | ETA ~{} мин (скорость {best})",
+                    "[launcher] order: {} | ETA ~{} min (speed {best})",
                     probes
                         .iter()
                         .map(|(m, _)| m.as_str())
@@ -91,13 +96,12 @@ fn do_download(cfg: &Config, aria_path: &Path) -> Result<(), String> {
         }
     }
 
-    if cfg.confirm && !ask(&format!("Скачать {}?", models::human(total)), true) {
-        println!("[launcher] отменено пользователем");
+    if cfg.confirm && !ask(&format!("Download {}?", models::human(total)), true) {
+        println!("[launcher] cancelled by user");
         return Ok(());
     }
 
     models::download_all(
-        aria_path,
         cfg,
         &miss,
         &mut log,
@@ -109,35 +113,30 @@ fn do_download(cfg: &Config, aria_path: &Path) -> Result<(), String> {
                     String::new()
                 };
                 println!(
-                    "[launcher] файл {i}: {:.1}%{rate}",
+                    "[launcher] file {i}: {:.1}%{rate}",
                     done as f64 / total as f64 * 100.0
                 );
             }
         },
     )?;
-    println!("[launcher] загрузка завершена");
+    println!("[launcher] download complete");
     Ok(())
 }
 
 fn print_status(cfg: &Config, exe_dir: &Path) {
-    println!("\n=== Статус ===");
+    println!("\n=== Status ===");
     print_gpu();
-    let aria_ok = exe_dir.join("aria2c.exe").is_file();
     let seppia_ok = exe_dir.join("seppia.exe").is_file();
     println!(
-        "aria2c.exe: {}",
-        if aria_ok { "есть" } else { "НЕТ" }
-    );
-    println!(
         "seppia.exe: {}",
-        if seppia_ok { "есть" } else { "НЕТ" }
+        if seppia_ok { "yes" } else { "NO" }
     );
     for item in models::collect(cfg) {
         let mark = match models::item_state(&item.local, &item.spec) {
             models::ItemState::Ok => "OK    ",
-            models::ItemState::SizeMismatch => "РАЗМЕР ",
-            models::ItemState::Missing => "НЕТ   ",
-            models::ItemState::Foreign => "ФАЙЛ  ",
+            models::ItemState::SizeMismatch => "SIZE  ",
+            models::ItemState::Missing => "MISS  ",
+            models::ItemState::Foreign => "OTHER ",
         };
         println!(
             "{mark} {} ({})",
@@ -151,44 +150,39 @@ fn print_status(cfg: &Config, exe_dir: &Path) {
 fn do_launch(cfg: &Config, exe_dir: &Path) {
     let seppia = exe_dir.join("seppia.exe");
     if !seppia.is_file() {
-        println!("[launcher] seppia.exe отсутствует — сначала установите движки (пункт 1)");
+        println!("[launcher] seppia.exe missing — install the engines first (option 1)");
         return;
     }
     if models::missing(cfg).len() > 0 {
-        println!("[launcher] не хватает файлов модели: {}", models::status_line(cfg));
-        if !ask("Скачать сейчас?", true) {
+        println!("[launcher] missing model files: {}", models::status_line(cfg));
+        if !ask("Download now?", true) {
             return;
         }
-        let mut log = |s: String| println!("{s}");
-        let Ok(aria_path) = aria::ensure(exe_dir, &mut log) else {
-            println!("[launcher] ошибка aria2: см. выше");
-            return;
-        };
-        if let Err(e) = do_download(cfg, &aria_path) {
-            println!("[launcher] ошибка загрузки: {e}");
+        if let Err(e) = do_download(cfg) {
+            println!("[launcher] download error: {e}");
             return;
         }
     }
     if !cfg.serve_model().is_file() {
-        println!("[launcher] основной файл модели не найден: {}", cfg.serve_model().display());
+        println!("[launcher] main model file not found: {}", cfg.serve_model().display());
         return;
     }
 
     let args = launch::build_args(cfg, None);
-    println!("\nКоманда:");
+    println!("\nCommand:");
     println!("  {} {}", seppia.display(), args.join(" "));
-    if !ask("\nЗапустить?", true) {
+    if !ask("\nStart?", true) {
         return;
     }
     match launch::run(&seppia, cfg) {
         Ok(status) => {
             if status.success() {
-                println!("[launcher] seppia завершилась нормально");
+                println!("[launcher] seppia exited normally");
             } else {
-                println!("[launcher] seppia завершилась с ошибкой: {status}");
+                println!("[launcher] seppia exited with error: {status}");
             }
         }
-        Err(e) => println!("[launcher] не удалось запустить seppia: {e}"),
+        Err(e) => println!("[launcher] failed to start seppia: {e}"),
     }
 }
 
@@ -199,7 +193,7 @@ pub fn run() -> i32 {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
-            eprintln!("Нажмите Enter для выхода...");
+            eprintln!("Press Enter to exit...");
             let mut sink = String::new();
             let _ = std::io::stdin().read_line(&mut sink);
             return 1;
@@ -208,17 +202,17 @@ pub fn run() -> i32 {
 
     println!("=== SEPPIA LAUNCHER ===");
     println!("config: {}", cfg_path.display());
-    println!("модель: {}", cfg.model_name);
+    println!("model: {}", cfg.model_name);
 
     loop {
         println!();
-        println!("  [1] Установить движки (aria2c + seppia.exe)");
-        println!("  [2] Скачать/проверить модели");
-        println!("  [3] Статус файлов");
-        println!("  [4] Запустить seppia serve");
-        println!("  [5] Открыть config.ini");
-        println!("  [0] Выход");
-        print!("выбор: ");
+        println!("  [1] Install engines (seppia.exe)");
+        println!("  [2] Download/verify models");
+        println!("  [3] File status");
+        println!("  [4] Start seppia serve");
+        println!("  [5] Open config.ini");
+        println!("  [0] Exit");
+        print!("choice: ");
         std::io::stdout().flush().ok();
 
         let mut line = String::new();
@@ -230,18 +224,13 @@ pub fn run() -> i32 {
         match line.trim() {
             "1" => {
                 match do_engines(&exe_dir) {
-                    Ok(p) => println!("[launcher] готово: {}", p.display()),
-                    Err(e) => println!("[launcher] ошибка: {e}"),
+                    Ok(p) => println!("[launcher] done: {}", p.display()),
+                    Err(e) => println!("[launcher] error: {e}"),
                 }
             }
             "2" => {
-                let mut log = |s: String| println!("{s}");
-                let Ok(aria_path) = aria::ensure(&exe_dir, &mut log) else {
-                    println!("[launcher] ошибка aria2 — выполните пункт 1");
-                    continue;
-                };
-                if let Err(e) = do_download(&cfg, &aria_path) {
-                    println!("[launcher] ошибка: {e}");
+                if let Err(e) = do_download(&cfg) {
+                    println!("[launcher] error: {e}");
                 }
             }
             "3" => print_status(&cfg, &exe_dir),
@@ -252,7 +241,7 @@ pub fn run() -> i32 {
                     .status();
             }
             "0" | "q" | "quit" => return 0,
-            _ => println!("неизвестная команда"),
+            _ => println!("unknown command"),
         }
     }
 }

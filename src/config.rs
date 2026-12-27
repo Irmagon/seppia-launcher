@@ -12,7 +12,7 @@ pub struct FileSpec {
 #[derive(Clone)]
 pub struct RepoSpec {
     pub repo: String,
-    /// локальная подпапка внутри models-dir (None = прямо в models-dir)
+    /// Local subdirectory inside models-dir (None = directly in models-dir)
     pub subdir: Option<String>,
     pub enable: bool,
     pub files: Vec<FileSpec>,
@@ -29,8 +29,8 @@ pub struct ServeOpts {
     pub embed_host: bool,
     pub vram_budget: String,
     pub extra: String,
-    /// прочие ключи [serve], известные только этой версии seppia:
-    /// (имя_флага_без_дефисов, значение); значение "true" = только флаг
+    /// Other [serve] keys known only to this seppia version:
+    /// (flag_name_without_dashes, value); value "true" = flag only
     pub extra_args: Vec<(String, String)>,
 }
 
@@ -38,15 +38,13 @@ pub struct ServeOpts {
 pub struct Config {
     pub base_dir: PathBuf,
     pub models_dir: PathBuf,
-    /// override каталога драфтера (None = models-dir/subdir)
+    /// Drafter directory override (None = models-dir/subdir)
     pub drafter_dir: Option<PathBuf>,
-    /// override каталога mmproj (None = models-dir)
+    /// mmproj directory override (None = models-dir)
     pub mmproj_dir: Option<PathBuf>,
     pub model_name: String,
     pub mirrors: Vec<String>,
     pub connections: u32,
-    pub split: String,
-    pub max_tries: u32,
     pub reserve_mb: u64,
     pub confirm: bool,
     pub probe: bool,
@@ -88,7 +86,7 @@ fn s(sections: &Sections, sec: &str, key: &str) -> Option<String> {
     sections.get(sec)?.get(key).cloned()
 }
 
-/// Ищет config.ini рядом с exe, затем в cwd; при отсутствии создаёт дефолтный.
+/// Looks for config.ini next to the exe, then in cwd; creates a default one if missing.
 pub fn locate() -> PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -111,8 +109,8 @@ pub fn locate() -> PathBuf {
 
 fn boolean(v: &str, def: bool) -> bool {
     match v.to_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" | "да" => true,
-        "0" | "false" | "no" | "off" | "нет" => false,
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
         _ => def,
     }
 }
@@ -165,39 +163,38 @@ fn parse_repo(sections: &Sections, sec: &str, default_enable: bool) -> RepoSpec 
 
 pub const DEFAULT_INI: &str = r#"; ============================================================
 ;  seppia launcher — config.ini
-;  Модели: https://github.com/sfumato-ai/seppia (раздел Supported Models)
+;  Models: https://github.com/sfumato-ai/seppia (see the Supported Models section)
 ; ============================================================
 
 [general]
-; зеркала в порядке приоритета: huggingface, hf-mirror, modelscope
+; mirrors in priority order: huggingface, hf-mirror, modelscope
 mirrors = huggingface,hf-mirror,modelscope
-connections = 8
-split = 8M
-max-tries = 5
-; запас свободного места на диске сверх объёма загрузки, MiB
+; number of parallel connections during download (at most 4)
+connections = 4
+; extra free disk space beyond the download size, in MiB
 reserve-mb = 512
-; спрашивать подтверждение перед загрузкой
+; ask for confirmation before downloading
 confirm = true
-; замерять скорость зеркал перед загрузкой
+; measure mirror speed before downloading
 probe = true
-; объём пробы, байт
+; probe size, in bytes
 probe-bytes = 33554432
-; каталог моделей (относительно config.ini)
+; models directory (relative to config.ini)
 models-dir = models
 
 [model]
 name = Qwen4-35B-A3B UD-IQ4_XS
 repo = unsloth/Qwen4-35B-A3B-GGUF
-; Эталонные размеры дефолтной модели (для валидации скачанного).
-; Кнопка «Скачать модели» в GUI / пункт меню в CLI качает ИМЕННО эту
-; дефолтную модель. Другие кванты/репозитории выбираются через HF-браузер
-; (поле «HF-репозиторий» + «Загрузить список») — там размеры берутся из
-; API HF и проверка по ini не применяется.
-; Формат: файл = путь в репозитории|размер в байтах (0 = не проверять)
+; Reference sizes of the default model (for validating downloads).
+; The "Download models" button in the GUI / the CLI menu item downloads
+; exactly this default model. Other quantizations/repositories are chosen
+; via the HF browser (the "HF repository" field + "Load list") — sizes there
+; come from the HF API and the ini check does not apply.
+; Format: file = path in the repository|size in bytes (0 = do not check)
 file1 = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|20516282464
 file2 = UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf|11520258240
 file3 = mmproj-F16.gguf|899283200
-; контрольные суммы (необязательно): file1-sha256 = <hex>
+; checksums (optional): file1-sha256 = <hex>
 
 [drafter]
 enable = true
@@ -208,37 +205,37 @@ file2 = config.json|2072
 file3 = configuration.json|73
 
 [serve]
-; дефолты подобраны под 16GB VRAM + 64GB RAM
+; defaults tuned for 16GB VRAM + 64GB RAM
 host = 127.0.0.1
 port = 8080
-; контекст: auto | число (262144 много для 16GB VRAM; 65536 безопасно)
+; context: auto | number (262144 is too much for 16GB VRAM; 65536 is safe)
 ctx = 65536
-; квантование KV: seal42 — компактный KV, экономит VRAM
+; KV quantization: seal42 — compact KV, saves VRAM
 kv-quant = seal42
-; drafter: true/false (использовать ли скачанный DFlash2)
+; drafter: true/false (use the downloaded DFlash2)
 drafter = true
-; vision через mmproj: true/false (выключено — экономим память)
+; vision via mmproj: true/false (off — saves memory)
 vision = false
-; держать таблицу эмбеддингов в RAM: true/false
+; keep the embedding table in RAM: true/false
 embed-host = true
-; бюджет VRAM (пусто = auto): например 12gb
+; VRAM budget (empty = auto): e.g. 12gb
 vram-budget =
-; дополнительные аргументы seppia serve (дословно)
+; extra seppia serve arguments (verbatim)
 extra =
-; — дополнительно —
+; — advanced —
 profile =
 prefill-chunk =
 kv-grow = true
-; KV-кэш с выгрузкой в RAM при нехватке VRAM
+; KV cache spilled to RAM when VRAM runs out
 kv-host-budget = 8gb
-; резерв VRAM под десктоп/драйверы
+; VRAM reserved for desktop/drivers
 vram-reserve = 1G
-; MoE-эксперты в RAM (модель ~32GB, в 16GB VRAM не влезает целиком)
+; MoE experts in RAM (model is ~32GB, does not fit entirely in 16GB VRAM)
 moe-host-budget = 24gb
-; spilled-MoE: hybrid = горячие слои на GPU, остальное в RAM
+; spilled-MoE: hybrid = hot layers on GPU, the rest in RAM
 spill-mode = hybrid
 drafter-path =
-; семплирование по умолчанию (рекомендации Qwen для A3B)
+; default sampling (Qwen recommendations for A3B)
 temperature = 0.6
 top-p = 0.95
 top-k = 20
@@ -261,7 +258,7 @@ model-id =
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = fs::read_to_string(path)
-            .map_err(|e| format!("не удалось прочитать {}: {e}", path.display()))?;
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let sections = parse_text(&text);
 
         let models_dir = match s(&sections, "general", "models-dir") {
@@ -303,7 +300,7 @@ impl Config {
             drafter_dir: opt_dir("drafter-dir"),
             mmproj_dir: opt_dir("mmproj-dir"),
             model_name: s(&sections, "model", "name")
-                .unwrap_or_else(|| "модель".to_string()),
+                .unwrap_or_else(|| "model".to_string()),
             mirrors: if mirrors.is_empty() {
                 vec!["huggingface".into()]
             } else {
@@ -311,12 +308,7 @@ impl Config {
             },
             connections: s(&sections, "general", "connections")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(8),
-            split: s(&sections, "general", "split")
-                .unwrap_or_else(|| "8M".to_string()),
-            max_tries: s(&sections, "general", "max-tries")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(5),
+                .unwrap_or(4),
             reserve_mb: s(&sections, "general", "reserve-mb")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(512),
@@ -375,14 +367,14 @@ impl Config {
 
         if cfg.model.repo.is_empty() || cfg.model.files.is_empty() {
             return Err(format!(
-                "в {} не заданы [model] repo и файлы",
+                "{} has no [model] repo and files set",
                 path.display()
             ));
         }
         Ok(cfg)
     }
 
-    /// локальный путь файла модели/драфтера
+    /// Local path of a model/drafter file
     pub fn local_path(&self, repo: &RepoSpec, f: &FileSpec) -> PathBuf {
         let name = Path::new(&f.subpath)
             .file_name()
@@ -394,7 +386,7 @@ impl Config {
         }
     }
 
-    /// первый файл основной модели (шард, который подаётся в serve)
+    /// First file of the main model (the shard passed to serve)
     pub fn serve_model(&self) -> PathBuf {
         self.model
             .files

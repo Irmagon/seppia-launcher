@@ -2,13 +2,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use crate::aria;
 use crate::config::{Config, FileSpec};
+use crate::dl;
 
 #[derive(Clone)]
 pub struct Item {
@@ -43,7 +42,7 @@ pub enum ItemState {
     Ok,
     Missing,
     SizeMismatch,
-    /// файл есть в каталоге, но не описан в config.ini
+    /// file exists in the directory but is not described in config.ini
     Foreign,
 }
 
@@ -131,20 +130,20 @@ pub fn check_space(
     #[cfg(windows)]
     {
         let Some(free) = win::free_bytes(&cfg.models_dir) else {
-            log("[launcher] проверка места пропущена (не удалось определить диск)".into());
+            log("[launcher] space check skipped (could not determine the disk)".into());
             return Ok(());
         };
         let need_plus = need + cfg.reserve_mb.saturating_mul(1024 * 1024);
         if free < need_plus {
             return Err(format!(
-                "мало места: свободно {}, нужно {} (включая резерв {} MiB)",
+                "not enough space: {} free, {} needed (including {} MiB reserve)",
                 human(free),
                 human(need_plus),
                 cfg.reserve_mb
             ));
         }
         log(format!(
-            "[launcher] места достаточно: свободно {}, нужно {}",
+            "[launcher] enough space: {} free, {} needed",
             human(free),
             human(need_plus)
         ));
@@ -157,7 +156,7 @@ pub fn check_space(
     }
 }
 
-/// Проба скорости зеркал: Range-запрос первого файла модели.
+/// Mirror speed probe: a Range request for the first model file.
 pub fn probe(cfg: &Config, log: &mut dyn FnMut(String)) -> Vec<(String, u64)> {
     let first = match cfg.model.files.first() {
         Some(f) => f,
@@ -172,7 +171,7 @@ pub fn probe(cfg: &Config, log: &mut dyn FnMut(String)) -> Vec<(String, u64)> {
             .unwrap_or("?")
             .to_string();
         let speed = probe_one(&url, cfg.probe_bytes);
-        log(format!("[launcher] проба {mirror}: {speed} Б/с"));
+        log(format!("[launcher] probe {mirror}: {speed} B/s"));
         out.push((mirror, speed));
     }
     out.sort_by(|a, b| b.1.cmp(&a.1));
@@ -224,9 +223,8 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Скачивание всех файлов. `prog` вызывается как (номер_файла, готово, всего, скорость_Б/с).
+/// Download all files. `prog` is called as (file_number, done, total, speed_B/s).
 pub fn download_all(
-    aria_path: &Path,
     cfg: &Config,
     items: &[Item],
     log: &mut dyn FnMut(String),
@@ -240,98 +238,68 @@ pub fn download_all(
             .unwrap_or_else(|| format!("file{}", idx + 1));
         let uris = mirror_urls(cfg, &item.repo, &item.spec.subpath);
         log(format!(
-            "[{}/{}] скачиваю {} ({})",
+            "[{}/{}] downloading {} ({})",
             idx + 1,
             items.len(),
             name,
             human(item.spec.size)
         ));
 
-        let dir = item
-            .local
-            .parent()
-            .unwrap_or(cfg.models_dir.as_path())
-            .to_path_buf();
-        let input = aria::write_input(
+        // progress: speed is computed here from byte deltas
+        let mut last_done: u64 = 0;
+        let mut last_time = Instant::now();
+        let mut speed: u64 = 0;
+        let mut last_log = Instant::now();
+        dl::fetch(
             &uris,
-            &dir,
-            &name,
+            &item.local,
+            item.spec.size,
             cfg.connections,
-            &cfg.split,
-            cfg.max_tries,
-            item.spec.sha256.as_deref(),
+            &mut |done, total| {
+                let now = Instant::now();
+                let dt = now.duration_since(last_time).as_secs_f64();
+                if dt >= 0.4 {
+                    if dt > 0.0 {
+                        speed = (done.saturating_sub(last_done) as f64 / dt) as u64;
+                    }
+                    last_done = done;
+                    last_time = now;
+                }
+                // verbose log: once every 5 seconds
+                if last_log.elapsed().as_secs_f64() >= 5.0 {
+                    log(format!(
+                        "[{name}] {:.1}% ({}/{}) , {:.1} MiB/s",
+                        done as f64 / total.max(1) as f64 * 100.0,
+                        human(done),
+                        human(total),
+                        speed as f64 / 1048576.0
+                    ));
+                    last_log = Instant::now();
+                }
+                prog(idx + 1, done.min(total.max(1)), total.max(1), speed);
+            },
         )
-        .map_err(|e| format!("input-file: {e}"))?;
-        let mut attempts = 0u32;
-        let status = loop {
-            attempts += 1;
-            let (mut child, prog_rx) = aria::spawn(aria_path, &input, cfg.connections, &cfg.split)
-                .map_err(|e| format!("запуск aria2c: {e}"))?;
-            // input-файл удаляем ПОСЛЕ завершения aria2c: раннее удаление — гонка,
-            // aria2 может не успеть его прочитать и упасть с кодом 1
-
-            // прогресс берём из вывода aria2 (размер файла на диске при
-            // многопоточной записи сразу «раздут» и врёт)
-            let mut last_done: u64 = 0;
-            let mut last_time = Instant::now();
-            let mut speed: u64 = 0;
-            let mut aria_total: u64 = 0;
-            let st = loop {
-                while let Ok(p) = prog_rx.try_recv() {
-                    if p.total > 0 {
-                        aria_total = p.total;
-                    }
-                    let now = Instant::now();
-                    let dt = now.duration_since(last_time).as_secs_f64();
-                    if dt >= 0.4 {
-                        if dt > 0.0 {
-                            speed = (p.done.saturating_sub(last_done) as f64 / dt) as u64;
-                        }
-                        last_done = p.done;
-                        last_time = now;
-                    }
-                    let total = if aria_total > 0 { aria_total } else { item.spec.size };
-                    prog(idx + 1, p.done.min(total.max(1)), total.max(1), speed);
-                }
-                match child.try_wait() {
-                    Ok(Some(s)) => break s,
-                    Ok(None) => thread::sleep(Duration::from_millis(200)),
-                    Err(e) => return Err(format!("aria2c: {e}")),
-                }
-            };
-            if st.success() || attempts >= 3 {
-                break st;
-            }
-            log(format!(
-                "[launcher] попытка {attempts} не удалась ({name}), пробую ещё раз — докачка с места обрыва"
-            ));
-            thread::sleep(Duration::from_secs(2));
-        };
-        if !status.success() {
-            let _ = fs::remove_file(&input);
-            return Err(format!("aria2c завершился с кодом {status} ({name})"));
-        }
-        let _ = fs::remove_file(&input);
+        .map_err(|e| format!("{name}: {e}"))?;
         prog(idx + 1, item.spec.size, item.spec.size, 0);
 
-        // контроль размера
+        // size check
         let meta = fs::metadata(&item.local)
-            .map_err(|e| format!("{} не появился: {e}", item.local.display()))?;
+            .map_err(|e| format!("{} did not appear: {e}", item.local.display()))?;
         if item.spec.size != 0 && meta.len() != item.spec.size {
             return Err(format!(
-                "{name}: размер {} != ожидалось {}",
+                "{name}: size {} != expected {}",
                 meta.len(),
                 item.spec.size
             ));
         }
-        // контроль sha256
+        // sha256 check
         if let Some(want) = &item.spec.sha256 {
             let got = sha256_file(&item.local).map_err(|e| format!("sha256 {name}: {e}"))?;
             if !got.eq_ignore_ascii_case(want) {
-                return Err(format!("{name}: sha256 не совпал"));
+                return Err(format!("{name}: sha256 mismatch"));
             }
         }
-        log(format!("[launcher] готово: {name}"));
+        log(format!("[launcher] done: {name}"));
     }
     Ok(())
 }
@@ -342,10 +310,10 @@ pub fn status_line(cfg: &Config) -> String {
         .iter()
         .filter(|i| item_state(&i.local, &i.spec) == ItemState::Ok)
         .count();
-    format!("{ok}/{} файлов на месте", items.len())
+    format!("{ok}/{} files in place", items.len())
 }
 
-/// Разбор имени шарда "Base-00001-of-00002.gguf" → (base, idx, total, ext).
+/// Parse a shard name "Base-00001-of-00002.gguf" → (base, idx, total, ext).
 pub fn parse_shard_name(name: &str) -> Option<(String, String, String, String)> {
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) => (s.to_string(), format!(".{e}")),
@@ -369,9 +337,9 @@ pub fn parse_shard_name(name: &str) -> Option<(String, String, String, String)> 
     ))
 }
 
-/// Унифицирует имена шардов в списке: у группы с одинаковыми total/ext
-/// база берётся у шарда с наименьшим индексом; остальные переименовываются
-/// под неё, сохраняя свой номер.
+/// Unifies shard names in the list: for a group with the same total/ext
+/// the base is taken from the shard with the smallest index; the rest are
+/// renamed to match it, keeping their own number.
 pub fn normalize_shard_names(names: &mut [String]) {
     let parsed: Vec<Option<(String, String, String, String)>> = names
         .iter()

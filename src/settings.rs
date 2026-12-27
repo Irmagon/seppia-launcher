@@ -8,120 +8,120 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x08000000;
 
-/// Параметр секции [serve] в config.ini.
+/// A [serve] section parameter in config.ini.
 pub struct Item {
-    /// ключ в [serve]
+    /// key in [serve]
     pub key: &'static str,
-    /// флаг, который должен присутствовать в `seppia serve --help-all`
+    /// flag that must be present in `seppia serve --help-all`
     pub flag: &'static str,
     pub label: &'static str,
     pub desc: &'static str,
-    /// true = булев (on/off), false = строка
+    /// true = boolean (on/off), false = string
     pub is_bool: bool,
 }
 
-/// Настройки serve с краткими описаниями (по документации seppia).
+/// Serve settings with short descriptions (per the seppia documentation).
 pub const ITEMS: &[Item] = &[
     Item {
         key: "host",
         flag: "--host",
-        label: "Хост",
-        desc: "Адрес, на котором сервер принимает подключения (по умолчанию 127.0.0.1)",
+        label: "Host",
+        desc: "Address the server accepts connections on (default 127.0.0.1)",
         is_bool: false,
     },
     Item {
         key: "port",
         flag: "--port",
-        label: "Порт",
-        desc: "Порт сервера (по умолчанию 8003)",
+        label: "Port",
+        desc: "Server port (default 8003)",
         is_bool: false,
     },
     Item {
         key: "ctx",
         flag: "--ctx",
-        label: "Контекст",
-        desc: "Максимальный размер контекста в токенах или auto",
+        label: "Context",
+        desc: "Maximum context size in tokens, or auto",
         is_bool: false,
     },
     Item {
         key: "kv-quant",
         flag: "--quant",
-        label: "Квант KV",
-        desc: "Квантование KV-кэша: seal4, seal42, seal3, seal2, int8, fp8 и др.",
+        label: "KV quant",
+        desc: "KV cache quantization: seal4, seal42, seal3, seal2, int8, fp8, etc.",
         is_bool: false,
     },
     Item {
         key: "drafter",
         flag: "--drafter",
         label: "Drafter",
-        desc: "Спекулятивное декодирование через drafter (DFlash2)",
+        desc: "Speculative decoding via drafter (DFlash2)",
         is_bool: true,
     },
     Item {
         key: "vision",
         flag: "--vision",
         label: "Vision",
-        desc: "Ввод изображений через mmproj",
+        desc: "Image input via mmproj",
         is_bool: true,
     },
     Item {
         key: "embed-host",
         flag: "--embed-host",
-        label: "Эмбеддинги в RAM",
-        desc: "Держать таблицу эмбеддингов в оперативной памяти",
+        label: "Embeddings in RAM",
+        desc: "Keep the embedding table in system memory",
         is_bool: true,
     },
     Item {
         key: "vram-budget",
         flag: "--vram-budget",
-        label: "Бюджет VRAM",
-        desc: "Ограничение видеопамяти, например 12gb; пусто = auto",
+        label: "VRAM budget",
+        desc: "Video memory limit, e.g. 12gb; empty = auto",
         is_bool: false,
     },
 ];
 
-/// Дополнительный параметр [serve] (передаётся в seppia как --ключ значение).
+/// Additional [serve] parameter (passed to seppia as --key value).
 pub struct AdvItem {
-    /// ключ = имя флага без "--"
+    /// key = flag name without "--"
     pub key: &'static str,
     pub label: &'static str,
     pub desc: &'static str,
     pub is_bool: bool,
 }
 
-/// Дополнительные параметры: движок/память, семплирование, сервер.
+/// Additional parameters: engine/memory, sampling, server.
 pub const ADV_ITEMS: &[AdvItem] = &[
-    // — движок и память —
-    AdvItem { key: "profile", label: "Профиль GPU", desc: "Готовый профиль serving (auto, 3090, 4090, 5090, none)", is_bool: false },
-    AdvItem { key: "prefill-chunk", label: "Chunk prefill", desc: "Токенов промпта на шаг prefill", is_bool: false },
-    AdvItem { key: "kv-grow", label: "Рост KV-кэша", desc: "Растить KV-кэш по требованию (CUDA VMM)", is_bool: true },
-    AdvItem { key: "kv-host-budget", label: "KV в RAM", desc: "Бюджет KV-кэша в RAM (например 4gb, auto, off)", is_bool: false },
-    AdvItem { key: "vram-reserve", label: "Резерв VRAM", desc: "Нижний порог свободной VRAM (например 512M, 1G, off)", is_bool: false },
-    AdvItem { key: "moe-host-budget", label: "MoE в RAM", desc: "Бюджет MoE-экспертов в RAM (unit обязателен; auto/off)", is_bool: false },
-    AdvItem { key: "spill-mode", label: "Режим spill", desc: "Spilled-MoE: auto, hybrid (CPU+GPU LRU) или gpu", is_bool: false },
-    AdvItem { key: "drafter-path", label: "Путь drafter", desc: "Веса drafter (по умолчанию <модель>/dflash2)", is_bool: false },
-    // — параметры запуска модели (семплирование по умолчанию) —
-    AdvItem { key: "temperature", label: "Temperature", desc: "Температура семплирования по умолчанию [0..2]", is_bool: false },
-    AdvItem { key: "top-p", label: "Top-p", desc: "Nucleus-семплирование top_p (0..1]", is_bool: false },
+    // — engine and memory —
+    AdvItem { key: "profile", label: "GPU profile", desc: "Ready-made serving profile (auto, 3090, 4090, 5090, none)", is_bool: false },
+    AdvItem { key: "prefill-chunk", label: "Chunk prefill", desc: "Prompt tokens per prefill step", is_bool: false },
+    AdvItem { key: "kv-grow", label: "KV growth", desc: "Grow the KV cache on demand (CUDA VMM)", is_bool: true },
+    AdvItem { key: "kv-host-budget", label: "KV in RAM", desc: "KV cache budget in RAM (e.g. 4gb, auto, off)", is_bool: false },
+    AdvItem { key: "vram-reserve", label: "VRAM reserve", desc: "Lower threshold of free VRAM (e.g. 512M, 1G, off)", is_bool: false },
+    AdvItem { key: "moe-host-budget", label: "MoE in RAM", desc: "MoE experts budget in RAM (unit required; auto/off)", is_bool: false },
+    AdvItem { key: "spill-mode", label: "Spill mode", desc: "Spilled-MoE: auto, hybrid (CPU+GPU LRU) or gpu", is_bool: false },
+    AdvItem { key: "drafter-path", label: "Drafter path", desc: "Drafter weights (default <model>/dflash2)", is_bool: false },
+    // — model launch parameters (default sampling) —
+    AdvItem { key: "temperature", label: "Temperature", desc: "Default sampling temperature [0..2]", is_bool: false },
+    AdvItem { key: "top-p", label: "Top-p", desc: "Nucleus sampling top_p (0..1]", is_bool: false },
     AdvItem { key: "top-k", label: "Top-k", desc: "top_k (0 = off)", is_bool: false },
     AdvItem { key: "min-p", label: "Min-p", desc: "min_p [0..1] (0 = off)", is_bool: false },
-    AdvItem { key: "presence-penalty", label: "Presence penalty", desc: "Штраф за уже упомянутое [-2..2]", is_bool: false },
-    AdvItem { key: "frequency-penalty", label: "Frequency penalty", desc: "Штраф за частоту токенов [-2..2]", is_bool: false },
-    AdvItem { key: "repeat-penalty", label: "Repeat penalty", desc: "Штраф за повторы (>0, 1 = off)", is_bool: false },
-    AdvItem { key: "structured-outputs", label: "Structured outputs", desc: "Принудительный JSON по схеме response_format", is_bool: true },
-    AdvItem { key: "max-model-len", label: "Лимит контекста API", desc: "Переопределить лимит контекста для API", is_bool: false },
-    // — сервер —
-    AdvItem { key: "log-level", label: "Уровень логов", desc: "TRACE, DEBUG, INFO, WARN, ERROR, OFF", is_bool: false },
-    AdvItem { key: "lang", label: "Язык UI/HUD", desc: "Локаль: auto, en, zh-CN, ja, ko, fr, de, es", is_bool: false },
-    AdvItem { key: "api-key", label: "API-ключ", desc: "Ключ для защищённых маршрутов API (пусто = без авторизации)", is_bool: false },
-    AdvItem { key: "cors-origin", label: "CORS origin", desc: "Access-Control-Allow-Origin (по умолчанию *, off = выкл)", is_bool: false },
-    AdvItem { key: "max-connections", label: "Макс. соединений", desc: "Одновременных TCP-соединений (по умолчанию 1024)", is_bool: false },
-    AdvItem { key: "max-queue", label: "Очередь запросов", desc: "Запросов в ожидании за активным (по умолчанию 64)", is_bool: false },
-    AdvItem { key: "rpm-limit", label: "Лимит RPM", desc: "Запросов в минуту (0 = без лимита)", is_bool: false },
-    AdvItem { key: "model-id", label: "Имя модели в API", desc: "Имя модели, отдаваемое API", is_bool: false },
+    AdvItem { key: "presence-penalty", label: "Presence penalty", desc: "Penalty for already mentioned tokens [-2..2]", is_bool: false },
+    AdvItem { key: "frequency-penalty", label: "Frequency penalty", desc: "Penalty for token frequency [-2..2]", is_bool: false },
+    AdvItem { key: "repeat-penalty", label: "Repeat penalty", desc: "Penalty for repeats (>0, 1 = off)", is_bool: false },
+    AdvItem { key: "structured-outputs", label: "Structured outputs", desc: "Force JSON per response_format schema", is_bool: true },
+    AdvItem { key: "max-model-len", label: "API context limit", desc: "Override the context limit for the API", is_bool: false },
+    // — server —
+    AdvItem { key: "log-level", label: "Log level", desc: "TRACE, DEBUG, INFO, WARN, ERROR, OFF", is_bool: false },
+    AdvItem { key: "lang", label: "UI/HUD language", desc: "Locale: auto, en, zh-CN, ja, ko, fr, de, es", is_bool: false },
+    AdvItem { key: "api-key", label: "API key", desc: "Key for protected API routes (empty = no auth)", is_bool: false },
+    AdvItem { key: "cors-origin", label: "CORS origin", desc: "Access-Control-Allow-Origin (default *, off = disabled)", is_bool: false },
+    AdvItem { key: "max-connections", label: "Max connections", desc: "Simultaneous TCP connections (default 1024)", is_bool: false },
+    AdvItem { key: "max-queue", label: "Request queue", desc: "Requests waiting behind the active one (default 64)", is_bool: false },
+    AdvItem { key: "rpm-limit", label: "RPM limit", desc: "Requests per minute (0 = no limit)", is_bool: false },
+    AdvItem { key: "model-id", label: "Model name in API", desc: "Model name exposed by the API", is_bool: false },
 ];
 
-/// Флаги, которые поддерживает установленная версия seppia (`serve --help-all`).
+/// Flags supported by the installed seppia version (`serve --help-all`).
 pub fn available_flags(seppia: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     if !seppia.is_file() {
@@ -142,18 +142,18 @@ pub fn available_flags(seppia: &Path) -> HashSet<String> {
     out
 }
 
-/// Точечная перезапись ключей секции [serve] в config.ini
-/// (остальные строки и комментарии сохраняются).
+/// Targeted rewrite of [serve] section keys in config.ini
+/// (other lines and comments are preserved).
 pub fn save_serve(path: &Path, updates: &[(&str, String)]) -> std::io::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
 
-    // индекс заголовка [serve]
+    // index of the [serve] header
     let sec = lines
         .iter()
         .position(|l| l.trim().to_lowercase() == "[serve]")
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "нет [serve]"))?;
-    // конец секции: следующий заголовок [..] или EOF
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no [serve]"))?;
+    // end of section: the next [..] header or EOF
     let end = lines[sec + 1..]
         .iter()
         .position(|l| l.trim().starts_with('['))
@@ -180,7 +180,7 @@ pub fn save_serve(path: &Path, updates: &[(&str, String)]) -> std::io::Result<()
             done.push(*key);
         }
     }
-    // недостающие ключи дописываем в конец секции
+    // missing keys are appended to the end of the section
     if !done.is_empty() {
         let insert_at = end;
         let mut extra: Vec<String> = Vec::new();
@@ -197,8 +197,8 @@ pub fn save_serve(path: &Path, updates: &[(&str, String)]) -> std::io::Result<()
     std::fs::write(path, out)
 }
 
-/// Точечная запись одного ключа произвольной секции (ключ дописывается
-/// в конец секции, если его ещё нет). Комментарии и остальные строки сохраняются.
+/// Targeted write of a single key in an arbitrary section (the key is appended
+/// to the end of the section if not present yet). Comments and other lines are preserved.
 pub fn set_key(path: &Path, section: &str, key: &str, value: &str) -> std::io::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
@@ -208,7 +208,7 @@ pub fn set_key(path: &Path, section: &str, key: &str, value: &str) -> std::io::R
         .iter()
         .position(|l| l.trim().eq_ignore_ascii_case(&header))
         .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, format!("нет секции [{section}]"))
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("no [{section}] section"))
         })?;
     let end = lines[sec + 1..]
         .iter()
@@ -244,7 +244,7 @@ mod tests {
         let p = dir.join("config.ini");
         std::fs::write(
             &p,
-            "[general]\nconnections = 8\n\n[serve]\n; комментарий\nhost = 127.0.0.1\nport = 8080\n\n[next]\nx = 1\n",
+            "[general]\nconnections = 8\n\n[serve]\n; comment\nhost = 127.0.0.1\nport = 8080\n\n[next]\nx = 1\n",
         )
         .unwrap();
         save_serve(
@@ -260,7 +260,7 @@ mod tests {
         assert!(t.contains("ctx = auto"));
         assert!(t.contains("host = 127.0.0.1"));
         assert!(t.contains("[next]"));
-        assert!(t.contains("; комментарий"));
+        assert!(t.contains("; comment"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,8 +4,8 @@ use std::process::Command;
 
 use crate::config::Config;
 
-/// Какой файл модели отдавать в serve: первый шард split-GGUF в models-dir,
-/// иначе — первый файл из config.
+/// Which model file to pass to serve: the first split-GGUF shard in models-dir,
+/// otherwise the first file from config.
 pub fn resolve_serve_model(cfg: &Config) -> PathBuf {
     if let Ok(entries) = std::fs::read_dir(&cfg.models_dir) {
         let mut first: Option<PathBuf> = None;
@@ -29,9 +29,9 @@ pub fn resolve_serve_model(cfg: &Config) -> PathBuf {
     cfg.serve_model()
 }
 
-/// Какой файл модели отдавать в serve с учётом выбора пользователя:
-/// первый отмеченный шард split-GGUF, иначе первый отмеченный .gguf,
-/// иначе — fallback к resolve_serve_model.
+/// Which model file to pass to serve, taking the user's selection into account:
+/// the first checked split-GGUF shard, otherwise the first checked .gguf,
+/// otherwise fall back to resolve_serve_model.
 pub fn resolve_serve_model_sel(cfg: &Config, sel: &HashSet<String>) -> PathBuf {
     if let Ok(entries) = std::fs::read_dir(&cfg.models_dir) {
         let mut shard: Option<PathBuf> = None;
@@ -67,7 +67,7 @@ pub fn resolve_serve_model_sel(cfg: &Config, sel: &HashSet<String>) -> PathBuf {
     resolve_serve_model(cfg)
 }
 
-/// Сборка аргументов `seppia serve ...`
+/// Build the `seppia serve ...` arguments
 pub fn build_args(cfg: &Config, sel: Option<&HashSet<String>>) -> Vec<String> {
     let model = match sel {
         Some(s) => resolve_serve_model_sel(cfg, s),
@@ -86,8 +86,9 @@ pub fn build_args(cfg: &Config, sel: Option<&HashSet<String>>) -> Vec<String> {
     args.push("--ctx".into());
     args.push(cfg.serve.ctx.clone());
 
-    // drafter: чекбоксы файлов приоритетнее настройки; чекбоксов нет (CLI) —
-    // смотрим настройку. Выключены явно (--drafter none), т.к. дефолт seppia — auto
+    // drafter: file checkboxes take precedence over the setting; when there are
+    // no checkboxes (CLI) — the setting is used. Explicitly off (--drafter none),
+    // since the seppia default is auto
     let ddir = cfg.drafter_dir();
     let drafter_on = match sel {
         Some(s) => std::fs::read_dir(&ddir)
@@ -110,8 +111,8 @@ pub fn build_args(cfg: &Config, sel: Option<&HashSet<String>>) -> Vec<String> {
         args.push("none".into());
     }
 
-    // vision: чекбоксы файлов приоритетнее настройки; чекбоксов нет (CLI) —
-    // смотрим настройку. Выключено явно (--no-vision)
+    // vision: file checkboxes take precedence over the setting; when there are
+    // no checkboxes (CLI) — the setting is used. Explicitly off (--no-vision)
     let mm = cfg.mmproj();
     let vision_on = match sel {
         Some(s) => mm
@@ -151,7 +152,7 @@ pub fn build_args(cfg: &Config, sel: Option<&HashSet<String>>) -> Vec<String> {
         args.push(tok.to_string());
     }
 
-    // дополнительные параметры из [serve] (только поддерживаемые версией)
+    // extra parameters from [serve] (only those supported by the version)
     for (key, value) in &cfg.serve.extra_args {
         let v = value.trim();
         if v.is_empty() || v == "false" {
